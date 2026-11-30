@@ -15,21 +15,27 @@ describe('searchDataIncludes', () => {
     expect(searchDataIncludes('jane doe (444) 112-3456', '112-3456')).toBe(true);
   });
 
-  it('finds a punctuation-free digit run when the query includes a dash', () => {
-    expect(searchDataIncludes('jane doe 14441123456', '112-3456')).toBe(true);
+  it('does not ignore a dash in a phone number query or stored value', () => {
+    expect(searchDataIncludes('jane doe 14441123456', '112-3456')).toBe(false);
+    expect(searchDataIncludes('jane doe (444) 112-3456', '1123456')).toBe(false);
   });
 
-  it('finds a dash-formatted stored value even when the query omits the dash', () => {
-    expect(searchDataIncludes('jane doe (444) 112-3456', '1123456')).toBe(true);
+  it('continues to ignore parentheses without ignoring hyphens', () => {
+    expect(searchDataIncludes('jane doe (444) 112-3456', '(444) 112-3456')).toBe(true);
+    expect(searchDataIncludes('jane doe 444 112-3456', '(444) 112-3456')).toBe(true);
   });
 
-  it('finds a hyphenated last name whether or not the query includes the hyphen', () => {
-    expect(searchDataIncludes('anthony smith-shawver', 'smithshawver')).toBe(true);
+  it('requires matching hyphens in names and locations', () => {
+    expect(searchDataIncludes('anthony smith-shawver', 'smithshawver')).toBe(false);
     expect(searchDataIncludes('anthony smith-shawver', 'smith-shawver')).toBe(true);
+    expect(searchDataIncludes('anthony smithshawver', 'smith-shawver')).toBe(false);
+    expect(searchDataIncludes('alice apt cv-43', 'cv43')).toBe(false);
+    expect(searchDataIncludes('alice apt cv-43', 'cv-43')).toBe(true);
   });
 
-  it('finds a hyphenated apartment/location number whether or not the query includes the hyphen', () => {
-    expect(searchDataIncludes('alice apt cv-43', 'cv43')).toBe(true);
+  it('treats a hyphen-only query as a real search', () => {
+    expect(searchDataIncludes('alice apt cv-43', '-')).toBe(true);
+    expect(searchDataIncludes('jane doe', '-')).toBe(false);
   });
 
   it('does not match when the text is genuinely absent', () => {

@@ -180,7 +180,7 @@ export default ({
     }
     var filterNumbers = '' + filterInput.replace(/\D/g, '').substr(-10);    // last 10 digits
     if (filterNumbers.length > 6) {    // this will be treated as a phone number
-      setPersonFilter(filterNumbers);
+      setPersonFilter(filterInput.includes('-') ? filterInput.toLowerCase() : filterNumbers);
       setRandomAddress(formatPhone(filterNumbers));
       return;
     }

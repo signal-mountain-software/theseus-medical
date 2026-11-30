@@ -36,11 +36,7 @@ beforeEach(() => {
   jest.clearAllMocks();
 });
 
-// Covers the dash/parens-insensitive comparison searchDataIncludes() adds on top of getSearchBlob's
-// existing preference for the precomputed search_data field - a phone number stored as a
-// punctuation-free digit run (the standard shape for every phone in search_data, cell or
-// DataDictionary-resolved) should still be found when the typed query includes a dash.
-it('finds a person by phone number even when the typed query includes a dash', () => {
+it('does not ignore a dash in a phone number query', () => {
   const members = [
     { person_id: 'p1', name: { first: 'Jane', last: 'Doe' }, search_data: 'jane doe 14441234567' },
     { person_id: 'p2', name: { first: 'John', last: 'Roe' }, search_data: 'john roe 15559876543' },
@@ -48,13 +44,13 @@ it('finds a person by phone number even when the typed query includes a dash', (
   renderDirectory(members);
 
   typeSearch('123-4567');
+  expect(screen.queryByText('Jane Doe')).not.toBeInTheDocument();
+  typeSearch('1234567');
   expect(screen.getByText('Jane Doe')).toBeInTheDocument();
   expect(screen.queryByText('John Roe')).not.toBeInTheDocument();
 });
 
-// A hyphenated last name should be found whether or not the hyphen is typed - the accepted
-// trade-off (discussed and approved) of stripping hyphens on both sides of the comparison.
-it('finds a hyphenated last name when the hyphen is omitted from the typed query', () => {
+it('matches a hyphenated last name only when the hyphen is included', () => {
   const members = [
     { person_id: 'p1', name: { first: 'Anthony', last: 'Smith-Shawver' }, search_data: 'anthony smith-shawver' },
     { person_id: 'p2', name: { first: 'Jane', last: 'Doe' }, search_data: 'jane doe' },
@@ -62,6 +58,8 @@ it('finds a hyphenated last name when the hyphen is omitted from the typed query
   renderDirectory(members);
 
   typeSearch('smithshawver');
+  expect(screen.queryByText('Anthony Smith-Shawver')).not.toBeInTheDocument();
+  typeSearch('smith-shawver');
   expect(screen.getByText('Anthony Smith-Shawver')).toBeInTheDocument();
   expect(screen.queryByText('Jane Doe')).not.toBeInTheDocument();
 });
