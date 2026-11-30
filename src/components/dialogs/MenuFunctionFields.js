@@ -3,9 +3,9 @@ import { Box, Button, TextField, Tooltip, Typography } from '@material-ui/core';
 import { Alert, Autocomplete } from '@material-ui/lab';
 import { cl, dbClient } from '../../util/AVAUtilities';
 
-export function parseMenuFunctionCall({ accountClass, target, paramsText }) {
+export function parseMenuFunctionCall({ accountClass, target, paramsText, operation = 'create' }) {
   if (accountClass !== 'master') {
-    throw new Error('Only master accounts can create Function menu items.');
+    throw new Error(`Only master accounts can ${operation} Function menu items.`);
   }
   if (typeof target !== 'string' || !target.trim()) {
     throw new Error('Please provide a target for the Function menu item.');

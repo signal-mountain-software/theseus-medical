@@ -296,6 +296,12 @@ export default ({ start_at }) => {
     editDescriptionTargets: [],
     editDescriptionUrl: '',
     editDescriptionHasUrl: false,
+    editDescriptionActivity: false,
+    editDescriptionCallExists: false,
+    editDescriptionCall: null,
+    editDescriptionFunctionTarget: '',
+    editDescriptionFunctionParamsText: '{}',
+    editDescriptionFunctionError: '',
     showAccessToSearch: false,
     showAddMessageTargetSearch: false,
     showEditMessageTargetSearch: false,
@@ -2562,6 +2568,33 @@ export default ({ start_at }) => {
 
   const handleSaveDescription = async () => {
     const { editDescriptionMenuId, editDescriptionShort, editDescriptionLong, editDescriptionShorthand, editDescriptionAvailableTo, editDescriptionColor, editDescriptionItemType, editDescriptionTargets, editDescriptionHasUrl, editDescriptionUrl } = reactData;
+    const canEditFunction = state.user?.account_class === 'master'
+      && editDescriptionItemType === 'function' && !reactData.editDescriptionActivity;
+    const originalCall = reactData.editDescriptionCall;
+    const originalTarget = originalCall?.target || '';
+    const originalParamsText = JSON.stringify(originalCall?.params ?? {}, null, 2);
+    const functionChanged = canEditFunction && (
+      reactData.editDescriptionFunctionTarget !== originalTarget
+      || reactData.editDescriptionFunctionParamsText !== originalParamsText
+    );
+    let updatedFunctionCall;
+    if (functionChanged) {
+      try {
+        const parsedCall = parseMenuFunctionCall({
+          accountClass: state.user?.account_class,
+          target: reactData.editDescriptionFunctionTarget,
+          paramsText: reactData.editDescriptionFunctionParamsText,
+          operation: 'edit',
+        });
+        updatedFunctionCall = {
+          ...(originalCall && typeof originalCall === 'object' && !Array.isArray(originalCall) ? originalCall : {}),
+          ...parsedCall,
+        };
+      } catch (error) {
+        updateReactData({ editDescriptionFunctionError: error.message }, true);
+        return;
+      }
+    }
     let saveWorked = true;
     const colorExpr = editDescriptionColor ? ', color = :c' : ' REMOVE color';
     const urlExpr = editDescriptionHasUrl ? ', #u = :u' : '';
@@ -2573,6 +2606,10 @@ export default ({ start_at }) => {
     if (editDescriptionColor) { exprValues[':c'] = editDescriptionColor; }
     if (editDescriptionItemType === 'menu') { exprValues[':allowAdd'] = reactData.editDescriptionAllowAdd || []; }
     if (editDescriptionHasUrl) { exprValues[':u'] = editDescriptionUrl || ''; }
+    if (functionChanged) {
+      exprValues[':call'] = updatedFunctionCall;
+      if (reactData.editDescriptionCallExists) { exprValues[':originalCall'] = originalCall; }
+    }
     await dbClient
       .update({
         TableName: 'MenuV3',
@@ -2580,15 +2617,31 @@ export default ({ start_at }) => {
           client_id: state.session.client_id,
           menu_id: editDescriptionMenuId
         },
-        UpdateExpression: `set #d = :d, available_to = :a${allowAddExpr}${colorExpr}${urlExpr}`,
-        ExpressionAttributeNames: { '#d': 'description', ...(editDescriptionHasUrl ? { '#u': 'url' } : {}) },
+        UpdateExpression: `set #d = :d, available_to = :a${allowAddExpr}${urlExpr}${functionChanged ? ', #call = :call' : ''}${colorExpr}`,
+        ExpressionAttributeNames: {
+          '#d': 'description',
+          ...(editDescriptionHasUrl ? { '#u': 'url' } : {}),
+          ...(functionChanged ? { '#call': 'call' } : {}),
+        },
+        ...(functionChanged ? {
+          ConditionExpression: reactData.editDescriptionCallExists ? '#call = :originalCall' : 'attribute_not_exists(#call)',
+        } : {}),
         ExpressionAttributeValues: exprValues
       })
       .promise()
       .catch((error) => {
         saveWorked = false;
         cl({ 'Error updating MenuV3 description': error });
+        if (functionChanged) {
+          updateReactData({
+            editDescriptionFunctionError: error.code === 'ConditionalCheckFailedException'
+              ? 'This function was changed by someone else. Reload the menu before editing it again.'
+              : 'Unable to save the menu item. Please try again.',
+          }, true);
+        }
       });
+
+    if (!saveWorked && functionChanged) { return; }
 
     if (saveWorked && editDescriptionItemType === 'message_target') {
       const updatedCall = {
@@ -2632,6 +2685,7 @@ export default ({ start_at }) => {
             if (editDescriptionColor) { cell.menuItemRec.color = editDescriptionColor; }
             else { delete cell.menuItemRec.color; }
             if (editDescriptionHasUrl) { cell.menuItemRec.url = editDescriptionUrl || ''; }
+            if (functionChanged) { cell.menuItemRec.call = deepCopy(updatedFunctionCall); }
             if (editDescriptionItemType === 'message_target') {
               if (!cell.menuItemRec.call) { cell.menuItemRec.call = { target: 'MessageForm', params: { options: {} } }; }
               cell.menuItemRec.call.params = cell.menuItemRec.call.params || {};
@@ -2661,6 +2715,7 @@ export default ({ start_at }) => {
       editDescriptionTargets: [],
       editDescriptionUrl: '',
       editDescriptionHasUrl: false,
+      editDescriptionFunctionError: '',
       menu_hierarchy: reactData.menu_hierarchy.map(level => level ? [...level] : level),
       alert: saveWorked
         ? { severity: 'success', title: 'Saved', message: 'Description updated.' }
@@ -5104,6 +5159,9 @@ export default ({ start_at }) => {
                   can_delete: canDeleteThisCard,
                   item_type: this_item.menu_itemType === 'menu' ? 'menu' : ((this_item.call?.target === 'MessageForm' && Array.isArray(this_item.call?.params?.options?.recipients) && this_item.call.params.options.recipients.length > 0) ? 'message_target' : this_item.menu_itemType),
                   targets: deepCopy(this_item.call?.params?.options?.recipients || []),
+                  activity: !!this_item.activity,
+                  call_exists: Object.prototype.hasOwnProperty.call(this_item, 'call'),
+                  call: this_item.call === undefined ? null : deepCopy(this_item.call),
                   url: (typeof this_item.url === 'string') ? this_item.url : '',
                 }
                 : null,
@@ -7219,6 +7277,12 @@ export default ({ start_at }) => {
                       editDescriptionCanDelete: !!edit.can_delete,
                       editDescriptionItemType: edit.item_type || null,
                       editDescriptionTargets: deepCopy(edit.targets || []),
+                      editDescriptionActivity: !!edit.activity,
+                      editDescriptionCallExists: !!edit.call_exists,
+                      editDescriptionCall: edit.call === undefined ? null : deepCopy(edit.call),
+                      editDescriptionFunctionTarget: edit.call?.target || '',
+                      editDescriptionFunctionParamsText: JSON.stringify(edit.call?.params ?? {}, null, 2),
+                      editDescriptionFunctionError: '',
                       editDescriptionUrl: edit.url || '',
                       editDescriptionHasUrl: !!edit.url,
                     }, true);
@@ -7465,6 +7529,23 @@ export default ({ start_at }) => {
                 fullWidth
                 style={{ marginBottom: 16 }}
               />
+            }
+            {state.user?.account_class === 'master' && reactData.editDescriptionItemType === 'function' && !reactData.editDescriptionActivity &&
+              <React.Fragment>
+                <MenuFunctionFields
+                  client_id={state.session.client_id}
+                  target={reactData.editDescriptionFunctionTarget}
+                  paramsText={reactData.editDescriptionFunctionParamsText}
+                  onChange={patch => updateReactData({
+                    ...(patch.target !== undefined ? { editDescriptionFunctionTarget: patch.target } : {}),
+                    ...(patch.paramsText !== undefined ? { editDescriptionFunctionParamsText: patch.paramsText } : {}),
+                    editDescriptionFunctionError: '',
+                  }, true)}
+                />
+                {reactData.editDescriptionFunctionError &&
+                  <Alert severity='error'>{reactData.editDescriptionFunctionError}</Alert>
+                }
+              </React.Fragment>
             }
             <Box display='flex' alignItems='center' style={{ marginBottom: 16 }}>
               <Typography variant='caption' style={{ color: 'gray', marginRight: 12, whiteSpace: 'nowrap' }}>{'Color'}</Typography>
