@@ -3,6 +3,7 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import { ThemeProvider, createMuiTheme } from '@material-ui/core/styles';
 import GroupPhotoDirectory from './GroupPhotoDirectory';
 import { getPerson } from '../../util/AVAPeople';
+import { lambda } from '../../util/AVAUtilities';
 
 jest.mock('../../hooks/useSession', () => {
   const state = { profile: { account_class: 'user' }, session: { client_id: 'client' }, accessList: {} };
@@ -21,7 +22,7 @@ jest.mock('../../util/AVAUtilities', () => ({
   isEmpty: value => !value || (typeof value === 'object' && !Object.keys(value).length),
   sentenceCase: value => value,
   getObject: () => null,
-  lambda: jest.fn(),
+  lambda: { invoke: jest.fn() },
   titleCase: value => value
 }));
 jest.mock('../../util/AVAGroups', () => ({ determineClass: jest.fn(), getRole: jest.fn() }));
@@ -31,7 +32,7 @@ jest.mock('./MakeMessage', () => () => null);
 const theme = createMuiTheme();
 const renderDirectory = (members, groupFilters = []) => render(
   <ThemeProvider theme={theme}>
-    <GroupPhotoDirectory options={{ groupMemberList: members, groupFilters }} />
+    <GroupPhotoDirectory options={{ pClient: 'client', groupMemberList: members, groupFilters }} />
   </ThemeProvider>
 );
 
@@ -39,6 +40,7 @@ const typeSearch = (text) => fireEvent.change(screen.getByRole('textbox'), { tar
 
 beforeEach(() => {
   jest.clearAllMocks();
+  lambda.invoke.mockReturnValue({ promise: () => Promise.resolve() });
 });
 
 it('does not ignore a dash in a phone number query', () => {
@@ -128,4 +130,40 @@ it('filters group members that are loaded by person ID', async () => {
   expect(screen.queryByText('John Doe')).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole('checkbox', { name: 'Residents' }));
   expect(await screen.findByText('John Doe')).toBeInTheDocument();
+});
+
+it('prints the intersection of selected groups and text search, and disables print for no matches', () => {
+  const members = [
+    { person_id: 'p1', name: { first: 'Jane', last: 'Doe' } },
+    { person_id: 'p2', name: { first: 'John', last: 'Doe' } },
+    { person_id: 'p3', name: { first: 'Joan', last: 'Doe' } },
+    { person_id: 'p4', name: { first: 'Joe', last: 'Doe' }, directory_option: 'exclude' },
+  ];
+  renderDirectory(members, [
+    { groupId: 'residents', groupName: 'Residents', personIds: ['p1', 'p2', 'p4'] },
+    { groupId: 'staff', groupName: 'Staff', personIds: ['p2', 'p3'] },
+  ]);
+  const print = screen.getByRole('button', { name: 'Print' });
+  fireEvent.click(print);
+  expect(JSON.parse(lambda.invoke.mock.calls[0][0].Payload).body.person_id).toEqual(['p1', 'p3', 'p2']);
+
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Residents' }));
+  typeSearch('john');
+  fireEvent.click(print);
+  expect(JSON.parse(lambda.invoke.mock.calls[1][0].Payload).body.person_id).toEqual(['p2']);
+
+  typeSearch('no match');
+  expect(print).toBeDisabled();
+  expect(lambda.invoke).toHaveBeenCalledTimes(2);
+});
+
+it('prints every matching person, including people beyond the first rendered batch', () => {
+  const members = Array.from({ length: 35 }, (_, i) => ({
+    person_id: `p${i}`,
+    name: { first: 'Person', last: `L${String(i).padStart(2, '0')}` },
+  }));
+  renderDirectory(members);
+  expect(screen.getByText('more...')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Print' }));
+  expect(JSON.parse(lambda.invoke.mock.calls[0][0].Payload).body.person_id).toEqual(members.map(person => person.person_id));
 });

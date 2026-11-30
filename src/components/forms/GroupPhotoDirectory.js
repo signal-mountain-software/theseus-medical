@@ -373,17 +373,6 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
         return ids;
     }, [options.groupFilters, selectedGroups]);
 
-    const requestedPersonIDs = React.useMemo(() => {
-        return rawMembers
-            .map((member) => {
-                if (typeof member === 'string') {
-                    return member.trim();
-                }
-                return `${member?.person_id || ''}`.trim();
-            })
-            .filter(Boolean);
-    }, [rawMembers]);
-
     const preloadedList = state?.accessList?.[pClient]?.list;
 
     const preloadedPeopleByID = React.useMemo(() => {
@@ -554,6 +543,12 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
         return directoryPeople.filter(hasDisplayName);
     }, [directoryPeople]);
 
+    const printablePersonIDs = React.useMemo(() => {
+        return displayablePeople
+            .map(person => `${person.person_id || ''}`.trim())
+            .filter(Boolean);
+    }, [displayablePeople]);
+
     const visiblePeople = React.useMemo(() => {
         return displayablePeople.slice(0, renderCount);
     }, [displayablePeople, renderCount]);
@@ -681,7 +676,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
             return;
         }
 
-        if (!pClient || requestedPersonIDs.length === 0) {
+        if (!pClient || printablePersonIDs.length === 0) {
             setSnackbar({ severity: 'warning', message: 'No accounts are available to print for this directory.' });
             return;
         }
@@ -695,7 +690,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                     report_title: directoryTitle,
                     paperSize: (state?.session?.directory_format?.paperSize || [563, 750]),
                     showImages: true,
-                    person_id: requestedPersonIDs,
+                    person_id: printablePersonIDs,
                 }
             })
         };
@@ -1129,7 +1124,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                     size='small'
                     startIcon={<PrintIcon fontSize='small' />}
                     onClick={handlePrintDirectory}
-                    disabled={requestingPrint || requestedPersonIDs.length === 0}
+                    disabled={requestingPrint || printablePersonIDs.length === 0}
                 >
                     {requestingPrint ? 'Submitting...' : 'Print'}
                 </Button>
