@@ -8,12 +8,16 @@ import Grid from '@material-ui/core/Grid';
 import TextField from '@material-ui/core/TextField';
 import Typography from '@material-ui/core/Typography';
 import InputAdornment from '@material-ui/core/InputAdornment';
+import Checkbox from '@material-ui/core/Checkbox';
+import FormControlLabel from '@material-ui/core/FormControlLabel';
 
 import SearchIcon from '@material-ui/icons/Search';
 import CloseIcon from '@material-ui/icons/ExitToApp';
 import PhoneInTalkIcon from '@material-ui/icons/PhoneInTalk';
 import SendIcon from '@material-ui/icons/Send';
 import PrintIcon from '@material-ui/icons/Print';
+import RadioButtonCheckedIcon from '@material-ui/icons/RadioButtonChecked';
+import RadioButtonUncheckedIcon from '@material-ui/icons/RadioButtonUnchecked';
 
 import useSession from '../../hooks/useSession';
 import useMediaQuery from '@material-ui/core/useMediaQuery';
@@ -78,6 +82,19 @@ const useStyles = makeStyles(theme => ({
     },
     topBar: {
         marginBottom: theme.spacing(2),
+    },
+    compactTopBar: {
+        marginBottom: theme.spacing(0.5),
+    },
+    groupFilterOption: {
+        marginLeft: 0,
+        marginRight: theme.spacing(1.5),
+    },
+    groupFilterControl: {
+        padding: theme.spacing(0.5),
+    },
+    groupFilterIcon: {
+        fontSize: '1rem',
     },
     searchField: {
         width: '100%',
@@ -180,6 +197,9 @@ const useStyles = makeStyles(theme => ({
         overflowY: 'auto',
         overflowX: 'hidden',
         paddingRight: theme.spacing(1),
+    },
+    compactGridScroller: {
+        marginTop: theme.spacing(1),
     },
     bottomActionBar: {
         flexShrink: 0,
@@ -310,6 +330,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
     const AVAClass = AVAclasses();
 
     const { groupMemberList, pClient, pGroupName, pStyle, pRole, pPatient, pPatientName } = options;
+    const hasGroupFilters = (options.groupFilters || []).length > 1;
     const directoryTitle = pGroupName || 'Photo Directory';
     const showContactInfo = !(
         options?.showContactInfo === false
@@ -325,6 +346,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
         || (pRole === 'responsible');
 
     const [searchValue, setSearchValue] = React.useState('');
+    const [selectedGroups, setSelectedGroups] = React.useState([]);
     const [personCache, setPersonCache] = React.useState({});
     const [memberOverrides, setMemberOverrides] = React.useState({});
     const [hiddenImagePeople, setHiddenImagePeople] = React.useState({});
@@ -340,6 +362,16 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
     const rawMembers = React.useMemo(() => {
         return normalizeList({ groupMemberList, pClient });
     }, [groupMemberList, pClient]);
+
+    const selectedGroupPeople = React.useMemo(() => {
+        const ids = new Set();
+        (options.groupFilters || []).forEach(group => {
+            if (selectedGroups.includes(group.groupId)) {
+                group.personIds.forEach(personId => ids.add(personId));
+            }
+        });
+        return ids;
+    }, [options.groupFilters, selectedGroups]);
 
     const requestedPersonIDs = React.useMemo(() => {
         return rawMembers
@@ -469,12 +501,11 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
             return (a?.person_id || '').localeCompare(b?.person_id || '');
         });
 
-        if (!searchValue.trim()) {
-            return records;
-        }
-
-        return records.filter(person => searchDataIncludes(getSearchBlob(person), searchValue));
-    }, [rawMembers, personCache, memberOverrides, searchValue]);
+        return records.filter(person =>
+            (selectedGroups.length === 0 || selectedGroupPeople.has(person.person_id))
+            && (!searchValue.trim() || searchDataIncludes(getSearchBlob(person), searchValue))
+        );
+    }, [rawMembers, personCache, memberOverrides, searchValue, selectedGroups, selectedGroupPeople]);
 
     const peopleByID = React.useMemo(() => {
         const response = {
@@ -517,7 +548,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
 
     React.useEffect(() => {
         setRenderCount(INITIAL_RENDER_COUNT);
-    }, [searchValue, directoryPeople.length]);
+    }, [searchValue, selectedGroups, directoryPeople.length]);
 
     const displayablePeople = React.useMemo(() => {
         return directoryPeople.filter(hasDisplayName);
@@ -712,7 +743,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                     {false && <Box className={classes.titleActions} />}
                 </Box>
 
-                <Box className={classes.topBar} display='flex' alignItems='center'>
+                <Box className={`${classes.topBar} ${hasGroupFilters ? classes.compactTopBar : ''}`} display='flex' alignItems='center'>
                     <TextField
                         className={classes.searchField}
                         label='Search & Filter'
@@ -730,18 +761,48 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                     />
                 </Box>
 
-                <Typography variant='body2' className={classes.resultCount}>
+                {hasGroupFilters &&
+                    <Box role='group' aria-label='Filter by group' >
+                        <Typography variant='caption' display='block'>Filter by group</Typography>
+                        <Box display='flex' flexWrap='wrap' style={{ maxHeight: 120, overflowY: 'auto',  marginTop: "-6px" }}>
+                            {options.groupFilters.map(group => (
+                                <FormControlLabel
+                                    key={group.groupId}
+                                    className={classes.groupFilterOption}
+                                    control={
+                                        <Checkbox
+                                            size='small'
+                                            color='primary'
+                                            className={classes.groupFilterControl}
+                                            icon={<RadioButtonUncheckedIcon className={classes.groupFilterIcon} />}
+                                            checkedIcon={<RadioButtonCheckedIcon className={classes.groupFilterIcon} />}
+                                            checked={selectedGroups.includes(group.groupId)}
+                                            onChange={() => setSelectedGroups(previous =>
+                                                previous.includes(group.groupId)
+                                                    ? previous.filter(id => id !== group.groupId)
+                                                    : [...previous, group.groupId]
+                                            )}
+                                        />
+                                    }
+                                    label={<Typography variant='caption'>{group.groupName}</Typography>}
+                                />
+                            ))}
+                        </Box>
+                    </Box>
+                }
+
+                <Typography variant={hasGroupFilters ? 'caption' : 'body2'} display='block' className={classes.resultCount}>
                     {rawMembers.length} people in this directory
                 </Typography>
-                {searchValue.trim() && (
-                    <Typography variant='body2' className={classes.resultCount}>
+                {(searchValue.trim() || selectedGroups.length > 0) && (
+                    <Typography variant={hasGroupFilters ? 'caption' : 'body2'} display='block' className={classes.resultCount}>
                         This is a filtered list. {directoryPeople.length} match{directoryPeople.length !== 1 ? 'es' : ''} found.
                     </Typography>
                 )}
             </Box>}
 
             {!showSuperSize &&
-                <Box className={classes.gridScroller} onScroll={handleGridScroll} ref={gridScrollerRef}>
+                <Box className={`${classes.gridScroller} ${hasGroupFilters ? classes.compactGridScroller : ''}`} onScroll={handleGridScroll} ref={gridScrollerRef}>
                     {directoryPeople.length === 0 && (
                         <Paper className={classes.emptyState} variant='outlined'>
                             <Typography variant='body1'>No people match your search.</Typography>

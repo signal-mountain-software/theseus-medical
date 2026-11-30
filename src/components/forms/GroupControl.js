@@ -4598,7 +4598,14 @@ export default ({ defaults, pSession, groupsManagedObject, focusAt, preSelectedG
                 groupMemberList: reactData.photoDirectoryPeople,
                 pClient: pSession.client_id,
                 pGroup: reactData.selectedGroup_id,
-                    pGroupName: reactData.selectedEventOccurrence?.description || reactData.selectedGroupRec?.group_name || reactData.selectedGroup_id,
+                pGroupName: reactData.selectedEventOccurrence?.description || reactData.selectedGroupRec?.group_name || reactData.selectedGroup_id,
+                groupFilters: (reactData.selectedEventOccurrence || reactData.selectedGroupRec?.upload)
+                  ? []
+                  : Object.entries(reactData.selectedGroupMembersPerGroup || {}).map(([groupId, members]) => ({
+                    groupId,
+                    groupName: groupsManagedObject[groupId]?.group_name || groupId,
+                    personIds: Object.keys(members || {}),
+                  })),
                 hideContactInfo: reactData.no_contact_directory
               }}
               onReset={closeDirectory}

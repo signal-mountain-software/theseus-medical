@@ -37,6 +37,9 @@ The usual title, color, and visibility controls still apply.
 entry to preview its target and params, or select it to populate the editable
 fields. Copying does not change title, color, or access. Function creation is
 master-only; the new card's `available_to` rules determine who can see it.
+Master accounts can also edit an existing Function's target and params from
+its menu-item editor. Activity-based functions and one-tap messages retain
+their separate editing behavior.
 
 ## Administrative Field Prompts
 
