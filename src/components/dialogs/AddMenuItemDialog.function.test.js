@@ -2,6 +2,7 @@ import React from 'react';
 import { fireEvent, render, screen, wait, within } from '@testing-library/react';
 import AddMenuItemDialog from './AddMenuItemDialog';
 import { parseMenuFunctionCall } from './MenuFunctionFields';
+import { validateAdminMenuAction } from './AdminMenuItemFields';
 import { cl, dbClient } from '../../util/AVAUtilities';
 
 let mockAccountClass = 'master';
@@ -95,6 +96,39 @@ it('requires a target', async () => {
   fireEvent.click(screen.getByText('Add'));
   expect(await screen.findByText(/Please provide a target/)).toBeInTheDocument();
   expect(dbClient.put).not.toHaveBeenCalled();
+});
+
+it('creates an Admin item with the selected administration action', async () => {
+  mockAccountClass = 'admin';
+  const onClose = jest.fn();
+  render(<AddMenuItemDialog open client_id='client' parentMenuId='parent' onClose={onClose} />);
+  await wait(() => expect(screen.getByText('Add').closest('button').disabled).toBe(false));
+  fireEvent.change(input('Title'), { target: { value: 'Find Someone' } });
+  fireEvent.click(screen.getByLabelText('Admin item'));
+  fireEvent.change(screen.getByLabelText('Administration action'), { target: { value: 'Quick Search' } });
+  fireEvent.click(await screen.findByRole('option', { name: 'Quick Search' }));
+  fireEvent.click(screen.getByText('Add'));
+  await wait(() => expect(onClose).toHaveBeenCalled());
+  expect(dbClient.put.mock.calls[0][0].Item).toMatchObject({
+    menu_itemType: 'admin_item', admin_action: 'quick_search',
+    description: { short: 'Find Someone', long: 'Find Someone' },
+  });
+  expect(dbClient.put.mock.calls[0][0].Item).not.toHaveProperty('children');
+});
+
+it('requires a selected administration action before saving', async () => {
+  render(<AddMenuItemDialog open client_id='client' parentMenuId='parent' onClose={jest.fn()} />);
+  await wait(() => expect(screen.getByText('Add').closest('button').disabled).toBe(false));
+  fireEvent.change(input('Title'), { target: { value: 'Admin' } });
+  fireEvent.click(screen.getByLabelText('Admin item'));
+  fireEvent.click(screen.getByText('Add'));
+  expect(await screen.findByText('Please select an administration action.')).toBeInTheDocument();
+  expect(dbClient.put).not.toHaveBeenCalled();
+});
+
+it('rejects unknown actions and non-administrative Admin item creation', () => {
+  expect(() => validateAdminMenuAction('patient', 'quick_search')).toThrow('Only administrative');
+  expect(() => validateAdminMenuAction('master', 'unknown_action')).toThrow('select an administration action');
 });
 
 it('loads every page of same-client Function entries, previews params, and copies only the call', async () => {

@@ -41,6 +41,15 @@ Master accounts can also edit an existing Function's target and params from
 its menu-item editor. Activity-based functions and one-tap messages retain
 their separate editing behavior.
 
+## Administration Menu Items
+
+Administrators, support staff, and master accounts can add an **Admin item**
+from either add-item dialog. Choose an administration action and set the
+card's title and visibility. The record stores `menu_itemType: "admin_item"`
+and an `admin_action` identifier. Actions retain the same account, session,
+and device availability checks as the administration menu; an unavailable
+action displays a warning instead of running.
+
 ## Administrative Field Prompts
 
 Administrative section prompts support plain text or HTML strings for text,

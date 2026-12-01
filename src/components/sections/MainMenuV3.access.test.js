@@ -4,6 +4,7 @@ import MainMenuV3 from './MainMenuV3';
 import { dbClient } from '../../util/AVAUtilities';
 
 let mockAccountClass = 'admin';
+let mockTileUI = false;
 jest.mock('@aws-amplify/auth', () => ({ Auth: {} }));
 jest.mock('react-cookie', () => ({ useCookies: () => [{}, jest.fn(), jest.fn()] }));
 jest.mock('react-idle-timer', () => ({ useIdleTimer: () => ({ start: jest.fn(), reset: jest.fn(), pause: jest.fn() }) }));
@@ -12,7 +13,7 @@ jest.mock('../../hooks/useWebPrompt', () => () => [null, null, jest.fn()]);
 jest.mock('../../hooks/useSession', () => () => ({
   state: {
     user: { account_class: mockAccountClass },
-    session: { client_id: 'client', user_id: 'user', patient_id: 'user', client_style: {}, expireAt: 0 },
+    session: { client_id: 'client', user_id: 'user', patient_id: 'user', client_style: { ui_tiles: mockTileUI }, expireAt: 0 },
     roles: [],
     groups: { adminHierarchy: [] },
     accessList: {}
@@ -63,7 +64,9 @@ jest.mock('../forms/MultiObservationFormC', () => () => null);
 jest.mock('../dialogs/RequestDashboardV3', () => () => null);
 jest.mock('../dialogs/IosInstall', () => () => null);
 jest.mock('../dialogs/ShowMenuB', () => () => null);
-jest.mock('./QuickSearch', () => props => (
+jest.mock('./QuickSearch', () => props => !props.options ? (
+  <div data-testid='quick-search'><button onClick={() => props.onClose([])}>Close search</button></div>
+) : (
   <div data-testid='access-picker'>
     <span>{props.options.title}</span>
     <span data-testid='picker-selections'>{JSON.stringify(props.reactData.selections)}</span>
@@ -77,11 +80,15 @@ let menuRec;
 let openViaAlert;
 let openAddMenu;
 let initialAddType;
+let initialAdminAction;
+let showMenuOnly;
 const realUseState = React.useState;
 
 beforeEach(() => {
   jest.clearAllMocks();
   mockAccountClass = 'admin';
+  mockTileUI = false;
+  document.createRange = () => ({ setStart: () => {}, setEnd: () => {}, commonAncestorContainer: document.body });
   window.matchMedia = jest.fn(() => ({ matches: false, addListener: jest.fn(), removeListener: jest.fn() }));
   menuRec = {
     menu_id: 'menu1', menu_itemType: 'menu',
@@ -92,6 +99,8 @@ beforeEach(() => {
   openViaAlert = false;
   openAddMenu = false;
   initialAddType = null;
+  initialAdminAction = '';
+  showMenuOnly = false;
   // Isolate the editor from menu bootstrapping, polling, and session-policy effects.
   jest.spyOn(React, 'useEffect').mockImplementation(() => {});
   jest.spyOn(React, 'useState').mockImplementation(initial => {
@@ -99,10 +108,11 @@ beforeEach(() => {
       const state = realUseState({
         ...initial,
         loading: false,
-        editDescriptionDialog: !openViaAlert && !openAddMenu,
+        editDescriptionDialog: !openViaAlert && !openAddMenu && !showMenuOnly,
         addMenuDialog: openAddMenu,
         addMenuDialogTitle: 'New Function',
         addMenuDialogType: initialAddType,
+        addMenuDialogAdminAction: initialAdminAction,
         addMenuDialogParent: 'menu1',
         addMenuDialogLevel: 1,
         addMenuDialogAvailableTo: ['group:team'],
@@ -161,6 +171,72 @@ it('allows a master to create a Function card through the main menu', async () =
   await wait(() => expect(editorState.addMenuDialog).toBe(false));
   expect(editorState.addMenuDialogFunctionTarget).toBe('');
   expect(editorState.addMenuDialogFunctionParamsText).toBe('{}');
+});
+
+it('creates an Admin item through the main menu', async () => {
+  openAddMenu = true;
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Admin item'));
+  fireEvent.change(screen.getByLabelText('Administration action'), { target: { value: 'Quick Search' } });
+  fireEvent.click(await screen.findByRole('option', { name: 'Quick Search' }));
+  fireEvent.click(screen.getByText('Add'));
+  await wait(() => expect(dbClient.put).toHaveBeenCalled());
+  expect(dbClient.put.mock.calls[0][0].Item).toMatchObject({
+    menu_itemType: 'admin_item', admin_action: 'quick_search',
+  });
+  expect(dbClient.put.mock.calls[0][0].Item).not.toHaveProperty('children');
+  await wait(() => expect(editorState.addMenuDialog).toBe(false));
+  expect(editorState.addMenuDialogAdminAction).toBe('');
+});
+
+it('requires a selected administration action in the main menu', async () => {
+  openAddMenu = true;
+  initialAddType = 'admin_item';
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByText('Add'));
+  expect(await screen.findByText('Please select an administration action.')).toBeInTheDocument();
+  expect(dbClient.put).not.toHaveBeenCalled();
+});
+
+it('blocks injected Admin item creation by non-administrative accounts', async () => {
+  mockAccountClass = 'patient';
+  openAddMenu = true;
+  initialAddType = 'admin_item';
+  initialAdminAction = 'quick_search';
+  render(<MainMenuV3 />);
+  expect(screen.queryByLabelText('Admin item')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText('Add'));
+  expect(await screen.findByText('Only administrative accounts can create Admin items.')).toBeInTheDocument();
+  expect(dbClient.put).not.toHaveBeenCalled();
+});
+
+it.each(['switch_client', 'register_session', 'toggle_notifications', 'unknown_action'])(
+  'does not run unavailable administration action %s from a card', async action => {
+    showMenuOnly = true;
+    menuRec.menu_itemType = 'admin_item';
+    menuRec.admin_action = action;
+    menuRec.description = { short: 'Admin Card', long: 'Admin Card' };
+    render(<MainMenuV3 />);
+    fireEvent.click(screen.getByText('Admin Card'));
+    expect(await screen.findByText(/not available for your current account or device/)).toBeInTheDocument();
+    expect(editorState.showClientSelect).toBe(false);
+    expect(editorState.showRedeemCodePrompt).toBe(false);
+  }
+);
+
+it.each([false, true])('runs quick search from a card and hidden menu (tile mode: %s)', tileMode => {
+  mockTileUI = tileMode;
+  showMenuOnly = true;
+  menuRec.menu_itemType = 'admin_item';
+  menuRec.admin_action = 'quick_search';
+  menuRec.description = { short: 'Search Card', long: 'Search Card' };
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByText('Search Card'));
+  expect(editorState.showQuickSearch).toBe(true);
+  fireEvent.click(screen.getByText('Close search'));
+  expect(editorState.showQuickSearch).toBe(false);
+  fireEvent.click(screen.getByText('Quick Search'));
+  expect(editorState.showQuickSearch).toBe(true);
 });
 
 it.each(['admin', 'support', 'patient'])('hides the Function radio and blocks injected Function creation for %s', async accountClass => {

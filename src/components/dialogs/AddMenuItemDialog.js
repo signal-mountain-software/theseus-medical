@@ -5,6 +5,7 @@ import { recordExists, cl, dbClient, deepCopy, s3 } from '../../util/AVAUtilitie
 import { AVATextStyle, AVAclasses } from '../../util/AVAStyles';
 import QuickSearch from '../sections/QuickSearch';
 import MenuFunctionFields, { parseMenuFunctionCall } from './MenuFunctionFields';
+import AdminMenuItemFields, { validateAdminMenuAction } from './AdminMenuItemFields';
 
 import {
   Box, Typography, Dialog, Button, TextField, FormControlLabel, IconButton,
@@ -269,6 +270,7 @@ const initialDialogState = () => ({
   phone: '',
   functionTarget: '',
   functionParamsText: '{}',
+  adminAction: '',
   availableTo: [],
   color: null,
   accessReviewed: false,
@@ -426,6 +428,14 @@ export default ({ open, client_id, parentMenuId, onClose }) => {
         return;
       }
     }
+    if (itemType === 'admin_item') {
+      try {
+        validateAdminMenuAction(state.user?.account_class, dlg.adminAction);
+      } catch (error) {
+        updateDlg({ alert: { severity: 'warning', title: 'Invalid Admin item', message: error.message } });
+        return;
+      }
+    }
     if ((itemType === 'link') && (linkSource === 'url') && !urlText) {
       updateDlg({ alert: { severity: 'warning', title: 'Missing URL', message: 'Please provide a URL when the card type is Link.' } });
       return;
@@ -562,6 +572,7 @@ export default ({ open, client_id, parentMenuId, onClose }) => {
       newMenuRec.call = { target: 'MessageForm', params: { options: { newMessage: true, recipients: deepCopy(messageTargets) } } };
     }
     else if (itemType === 'function') { newMenuRec.call = functionCall; }
+    else if (itemType === 'admin_item') { newMenuRec.admin_action = dlg.adminAction; }
     else {
       newMenuRec.children = ['add_item_instructions'];
       if (Object.prototype.hasOwnProperty.call(parentRec.Item, 'allow_add')) {
@@ -632,6 +643,7 @@ export default ({ open, client_id, parentMenuId, onClose }) => {
                 <FormControlLabel value='message_target' control={<Radio color='primary' />} label='One-tap Message' />
                 <FormControlLabel value='phone_dial' control={<Radio color='primary' />} label='Auto-dial Phone' />
                 {isMaster && <FormControlLabel value='function' control={<Radio color='primary' />} label='Function' />}
+                <FormControlLabel value='admin_item' control={<Radio color='primary' />} label='Admin item' />
               </RadioGroup>
             </React.Fragment>
           }
@@ -647,6 +659,11 @@ export default ({ open, client_id, parentMenuId, onClose }) => {
                 ...(patch.paramsText !== undefined ? { functionParamsText: patch.paramsText } : {}),
               })}
             />
+          }
+
+          {is_support && dlg.type === 'admin_item' &&
+            <AdminMenuItemFields value={dlg.adminAction} disabled={dlg.saving}
+              onChange={adminAction => updateDlg({ adminAction })} />
           }
 
           {(dlg.type === 'link' || !is_support) &&
