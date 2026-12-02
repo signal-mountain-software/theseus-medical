@@ -900,23 +900,10 @@ export function makeSearchData(iArray) {
     return wordCheck.join(' ');
 }
 
-// Strips punctuation that's harmless to drop but otherwise blocks an obviously-intended match:
-// phone formatting ("(", ")", "-") and the hyphen in a hyphenated name ("Smith-Shawver") or
-// location ("CV-43"). Deliberately leaves whitespace alone - this is scoped to punctuation, not
-// a general "ignore everything" normalizer, so multi-word search_data/query behavior is otherwise
-// unaffected. The one accepted side effect: stripping the hyphen merges a hyphenated name/location
-// into one run (e.g. "Smith-Shawver" -> "smithshawver"), so an unrelated query could occasionally
-// land inside that merged boundary (e.g. "miths") - a deliberate, small trade-off for consistently
-// finding phone numbers and hyphenated text regardless of whether punctuation was typed.
-const stripSearchPunctuation = (value) => `${value || ''}`.replace(/[()-]/g, '');
+// Ignore phone-number parentheses, but retain hyphens as searchable characters.
+const stripSearchPunctuation = (value) => `${value || ''}`.replace(/[()]/g, '');
 
-// Shared substring-match comparison for the "search_data only" search standard (see
-// GroupPhotoDirectory.js's getSearchBlob and PersonFilter.js's okToShow) - lowercases and strips
-// punctuation from both sides before comparing, so formatting differences on either side (a
-// DataDictionary-resolved phone's "(444) 112-3456" vs. a typed "112-3456" or "1123456", or a
-// hyphenated name typed with or without its hyphen) don't block an otherwise-matching search.
-// Every "search_data only" consumer should call this instead of its own `.includes()` check, so a
-// fix here (like this one) reaches every consumer instead of needing to be re-applied per file.
+// Shared case-insensitive substring comparison for the "search_data only" search standard.
 export function searchDataIncludes(searchData, queryText) {
     const needle = stripSearchPunctuation(`${queryText || ''}`.toLowerCase().trim());
     if (!needle) { return true; }
@@ -979,9 +966,7 @@ export async function buildPersonSearchData({ personRec, client_id, extraWords }
             // (e.g. "(444) 112-3456") but also carries a punctuation-free `details.raw` (e.g.
             // "4441123456") - prefer that digits-only form so every phone number in search_data
             // is a single contiguous digit run, matching the cell-phone handling in
-            // makeSearchData() below instead of silently diverging from it. See
-            // searchDataIncludes() for the comparison-side half of this (a typed query's own
-            // punctuation also has to be stripped before matching either form).
+            // makeSearchData() below instead of silently diverging from it.
             const word = coerceSearchableValue(entry?.details?.raw ?? entry?.formatted ?? entry?.raw);
             if (word) { extraTerms.push(word); }
         });

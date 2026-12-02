@@ -115,7 +115,10 @@ beforeEach(() => {
             item_type: menuRec.menu_itemType,
             description_short: 'Resources',
             available_to: menuRec.available_to,
-            allow_add: menuRec.allow_add
+            allow_add: menuRec.allow_add,
+            activity: !!menuRec.activity,
+            call_exists: Object.prototype.hasOwnProperty.call(menuRec, 'call'),
+            call: menuRec.call || null,
           }
         } : false,
         editDescriptionMenuId: menuRec.menu_id,
@@ -181,6 +184,114 @@ it('blocks invalid Function JSON without a database write in the main menu', asy
   fireEvent.click(screen.getByText('Add'));
   expect(await screen.findByText(/Params must be valid JSON/)).toBeInTheDocument();
   expect(dbClient.put).not.toHaveBeenCalled();
+});
+
+it('loads and saves function edits atomically while preserving other call attributes', async () => {
+  mockAccountClass = 'master';
+  openViaAlert = true;
+  menuRec.menu_itemType = 'function';
+  menuRec.call = {
+    target: 'ShowGroup',
+    params: { options: { group: 'old', session: '<sessionRec>' } },
+    extra: { preserve: true },
+  };
+  const originalCall = JSON.parse(JSON.stringify(menuRec.call));
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  expect(menuInput('Function target')).toHaveValue('ShowGroup');
+  expect(JSON.parse(menuInput('Function params (JSON)').value)).toEqual(originalCall.params);
+  const params = { request: { form_id: 'form', session: '<sessionRec>' } };
+  fireEvent.change(menuInput('Function target'), { target: { value: 'FormFillB' } });
+  fireEvent.change(menuInput('Function params (JSON)'), { target: { value: JSON.stringify(params) } });
+  fireEvent.click(screen.getByText('Save'));
+  await wait(() => expect(dbClient.update).toHaveBeenCalled());
+  const spec = dbClient.update.mock.calls[0][0];
+  expect(spec.UpdateExpression).toContain('#call = :call');
+  expect(spec.ConditionExpression).toBe('#call = :originalCall');
+  expect(spec.ExpressionAttributeValues[':originalCall']).toEqual(originalCall);
+  expect(spec.ExpressionAttributeValues[':call']).toEqual({ target: 'FormFillB', params, extra: { preserve: true } });
+  await wait(() => expect(menuRec.call).toEqual({ target: 'FormFillB', params, extra: { preserve: true } }));
+});
+
+it('keeps invalid function edits open without writing', async () => {
+  mockAccountClass = 'master';
+  openViaAlert = true;
+  menuRec.menu_itemType = 'function';
+  menuRec.call = { target: 'ShowGroup', params: {} };
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  fireEvent.change(menuInput('Function params (JSON)'), { target: { value: '{bad' } });
+  fireEvent.click(screen.getByText('Save'));
+  expect(await screen.findByText(/Params must be valid JSON/)).toBeInTheDocument();
+  expect(dbClient.update).not.toHaveBeenCalled();
+  expect(menuRec.call).toEqual({ target: 'ShowGroup', params: {} });
+});
+
+it('allows adding a missing function call without overwriting a concurrent one', async () => {
+  mockAccountClass = 'master';
+  openViaAlert = true;
+  menuRec.menu_itemType = 'function';
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  fireEvent.change(menuInput('Function target'), { target: { value: 'FormFillB' } });
+  fireEvent.click(screen.getByText('Save'));
+  await wait(() => expect(dbClient.update).toHaveBeenCalled());
+  const spec = dbClient.update.mock.calls[0][0];
+  expect(spec.ConditionExpression).toBe('attribute_not_exists(#call)');
+  expect(spec.ExpressionAttributeValues[':call']).toEqual({ target: 'FormFillB', params: {} });
+});
+
+it('leaves an unchanged legacy function call alone when saving other fields', async () => {
+  mockAccountClass = 'master';
+  openViaAlert = true;
+  menuRec.menu_itemType = 'function';
+  menuRec.call = { target: '', params: null, extra: true };
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  fireEvent.click(screen.getByText('Save'));
+  await wait(() => expect(dbClient.update).toHaveBeenCalled());
+  expect(dbClient.update.mock.calls[0][0].UpdateExpression).not.toContain('#call');
+  expect(menuRec.call).toEqual({ target: '', params: null, extra: true });
+});
+
+it('reports concurrent function edits without applying or discarding the draft', async () => {
+  mockAccountClass = 'master';
+  openViaAlert = true;
+  menuRec.menu_itemType = 'function';
+  menuRec.call = { target: 'ShowGroup', params: {} };
+  dbClient.update.mockImplementation(() => ({ promise: async () => {
+    const error = new Error('conflict');
+    error.code = 'ConditionalCheckFailedException';
+    throw error;
+  } }));
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  fireEvent.change(menuInput('Function target'), { target: { value: 'FormFillB' } });
+  fireEvent.click(screen.getByText('Save'));
+  expect(await screen.findByText(/changed by someone else/)).toBeInTheDocument();
+  expect(menuInput('Function target')).toHaveValue('FormFillB');
+  expect(menuRec.call.target).toBe('ShowGroup');
+});
+
+it.each(['admin', 'support'])('does not expose function editing to %s', accountClass => {
+  mockAccountClass = accountClass;
+  openViaAlert = true;
+  menuRec.menu_itemType = 'function';
+  menuRec.call = { target: 'ShowGroup', params: {} };
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  expect(screen.queryByLabelText('Function target')).not.toBeInTheDocument();
+});
+
+it.each(['activity', 'message_target'])('keeps %s editing separate from function call editing', type => {
+  mockAccountClass = 'master';
+  openViaAlert = true;
+  menuRec.menu_itemType = type === 'activity' ? 'function' : type;
+  menuRec.call = { target: 'MessageForm', params: { options: { recipients: ['person:user'] } } };
+  if (type === 'activity') { menuRec.activity = 'activity_code'; }
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  expect(screen.queryByLabelText('Function target')).not.toBeInTheDocument();
 });
 
 it.each(['put', 'update'])('keeps the main-menu Function draft open on %s failure', async operation => {
