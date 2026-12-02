@@ -919,7 +919,8 @@ export default ({ request = {}, onClose }) => {
               Key: {
                 session_id: reactData.pertains_to
               },
-              TableName: "SessionsV2"
+              TableName: "SessionsV2",
+              ...(request.consistentAccountReads ? { ConsistentRead: true } : {})
             });
             updateReactData({
               sessionRec: reactData.sessionRec
@@ -1068,7 +1069,8 @@ export default ({ request = {}, onClose }) => {
                 Key: {
                   session_id: reactData.pertains_to
                 },
-                TableName: "SessionsV2"
+                TableName: "SessionsV2",
+                ...(request.consistentAccountReads ? { ConsistentRead: true } : {})
               });
               updateReactData({
                 sessionRec: reactData.sessionRec
@@ -1970,7 +1972,8 @@ export default ({ request = {}, onClose }) => {
         Key: {
           person_id: pertains_to
         },
-        TableName: "People"
+        TableName: "People",
+        ...(request.consistentAccountReads ? { ConsistentRead: true } : {})
       });
       let familyRec = null;
       if (gotPerson.family_groups && Array.isArray(gotPerson.family_groups) && gotPerson.family_groups.length > 0) {
@@ -2002,7 +2005,7 @@ export default ({ request = {}, onClose }) => {
       pertains_to_name = state.session.client_name;
     }
     else {
-      pertains_to_name = (`${reactData.peopleRec[pertains_to]?.name?.first} ${reactData.peopleRec[pertains_to]?.name?.last}` || state.session.client_name).trim();
+      pertains_to_name = `${reactData.peopleRec[pertains_to]?.name?.first || ''} ${reactData.peopleRec[pertains_to]?.name?.last || ''}`.trim();
     }
     let tempTitle;
     if (pertains_to_name) {
@@ -3858,9 +3861,7 @@ export default ({ request = {}, onClose }) => {
       }
     }
     else if (isEmpty(object)) {
-      let resolvedObj = resolveValue({}, key, value);
-      object = resolvedObj;
-      return object;
+      return { [this_key]: resolveValue({}, key, value) };
     }
     else if (!object.hasOwnProperty(this_key)) {
       let resolvedObj = resolveValue({}, key, value);
@@ -4147,13 +4148,15 @@ export default ({ request = {}, onClose }) => {
     if (!reactData.peopleRec.hasOwnProperty(reactData.pertains_to)) {
       reactData.peopleRec[reactData.pertains_to] = await getDb({
         Key: { person_id: reactData.pertains_to },
-        TableName: "People"
+        TableName: "People",
+        ...(request.consistentAccountReads ? { ConsistentRead: true } : {})
       });
     }
     if (!reactData.sessionRec.hasOwnProperty(reactData.pertains_to)) {
       reactData.sessionRec[reactData.pertains_to] = await getDb({
         Key: { session_id: reactData.pertains_to },
-        TableName: "SessionsV2"
+        TableName: "SessionsV2",
+        ...(request.consistentAccountReads ? { ConsistentRead: true } : {})
       });
     }
     updateReactData({
@@ -5578,7 +5581,8 @@ export default ({ request = {}, onClose }) => {
     // we couldn't find an appropriate document to continue with, so we'll start a new one
     const { sections, document_title } = await initializeFromDoc({
       form_id: reactData.form_id,
-      pertains_to: reactData.pertains_to
+      pertains_to: reactData.pertains_to,
+      documentRec: { field_values: request.initialFieldValues || {} }
     });
     await processAllFieldsForDisplay();
     let nowTime = new Date().getTime();

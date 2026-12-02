@@ -221,6 +221,15 @@ type. URL and login-preauthorization entry points retain their existing
 verification requirements, and authorization must name the supplied
 `account_type`. An absent or null prop preserves the existing selection flow.
 
+An account type may specify `form_id` to use FormFillB. For a manually selected
+new account, including one created through preauthorization, QuickAdd creates
+People and SessionsV2 placeholders before opening the form. Matching
+preauthorization field names are used as initial form answers. Form-mapped
+session fields are retained when account setup finishes. New placeholders remain
+marked incomplete until setup succeeds; an abandoned placeholder reserves its
+user ID and requires support to resolve if encountered in a later lookup.
+A form-backed configuration does not need a `field_list`.
+
 ## Form Group Removals
 
 FormFillB's stage `on_complete_groups` / `on_entry_groups` rules and final-save
