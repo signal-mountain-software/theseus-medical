@@ -1596,6 +1596,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
         .update({
           TableName: 'PreAuthorization',
           Key: { client_id: reactData.client_id, preauth_key: preAuthRec.preauth_key },
+          ConditionExpression: 'attribute_exists(preauth_key)',
           UpdateExpression:
             'SET used_by = list_append(if_not_exists(used_by, :empty), :newEntry), ' +
             'used_at = if_not_exists(used_at, :now)',

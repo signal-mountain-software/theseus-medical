@@ -338,15 +338,17 @@ export async function getGroupAccess(client_id, person_id, options) {
     ExpressionAttributeValues: { ':c': client_id },
     TableName: "Groups"
   };
-  let everyGroup = await dbClient
-    .query(qParm)
-    .promise()
-    .catch(error => {
-      cl({
-        'Error reading Groups': error,
-        client_id: `<${client_id}>`
+  let everyGroup = options && Array.isArray(options.groupRecords)
+    ? { Items: options.groupRecords }
+    : await dbClient
+      .query(qParm)
+      .promise()
+      .catch(error => {
+        cl({
+          'Error reading Groups': error,
+          client_id: `<${client_id}>`
+        });
       });
-    });
   if (!recordExists(everyGroup)) {
     return [groups_person_belongsTo, rejectObject];
   }
@@ -2350,6 +2352,8 @@ export async function getGroupHierarchy(pClient_id, options) {
   options can be as follows (all optional and treated as FALSE is missing)
   {
     sort: true,    return the names sorted at each level of the hierarchy   
+    groupRecords: [...], use preloaded Groups records rather than querying
+    includeAll: true, include all group types in preloaded groupRecords
   }
   */
   if (!pClient_id) {
@@ -2362,15 +2366,22 @@ export async function getGroupHierarchy(pClient_id, options) {
     FilterExpression: 'group_type IN (:a, :p)',
     TableName: "Groups"
   };
-  let groupRec = await dbClient
-    .query(qParm)
-    .promise()
-    .catch(error => {
-      cl({
-        'Error reading Groups': error,
-        client_id: `<${pClient_id}>`
+  if (options?.includeAll && !Array.isArray(options.groupRecords)) {
+    throw new Error('All group types require preloaded groupRecords.');
+  }
+  let groupRec = options && Array.isArray(options.groupRecords)
+    ? { Items: options.groupRecords
+      .filter(group => options.includeAll || group.group_type === 'admin' || group.group_type === 'parent')
+      .map(group => ({ ...group })) }
+    : await dbClient
+      .query(qParm)
+      .promise()
+      .catch(error => {
+        cl({
+          'Error reading Groups': error,
+          client_id: `<${pClient_id}>`
+        });
       });
-    });
   if (!recordExists(groupRec)) { return {}; }
   let hierarchy = {};  // keys are '__TOP__' and any group that has children; value is an object whose keys are the clidren of this entry's key
   let customRec = await getCustomizations('client_name', pClient_id);
@@ -2386,12 +2397,12 @@ export async function getGroupHierarchy(pClient_id, options) {
     if (!groupRec.Items[g].belongs_to) { groupRec.Items[g].belongs_to = '__TOP__'; }
     let thisGroup = groupRec.Items[g];
     // **** NOTE: I think we nee to include group_types 'open' and 'public' in this test to assure they are accessible
-    if ((thisGroup.group_type === 'admin') || (thisGroup.group_type === 'parent')) {
+    if (options?.includeAll || (thisGroup.group_type === 'admin') || (thisGroup.group_type === 'parent')) {
       if (!hierarchy.hasOwnProperty(thisGroup.belongs_to)) {
         hierarchy[thisGroup.belongs_to] = {};
       }
       hierarchy[thisGroup.belongs_to][thisGroup.group_id] = {};
-      nameObj[thisGroup.group_id] = thisGroup.name;
+      nameObj[thisGroup.group_id] = thisGroup.name || thisGroup.group_name || thisGroup.group_id;
       messagingObj[thisGroup.group_id] = [];
       if (thisGroup.common_activities && (thisGroup.common_activities.length > 0)) {
         thisGroup.common_activities.forEach(activity => {
@@ -2423,7 +2434,7 @@ export async function getGroupHierarchy(pClient_id, options) {
       classObj[thisGroup.group_id] = thisGroup.admin_class || 'other';
       sortOrderObj[thisGroup.group_id] = thisGroup.display_order ?? null;
       let cKey = `${pClient_id}//${thisGroup.group_id}`;
-      groupRecs[cKey] = thisGroup;
+      if (!Array.isArray(options?.groupRecords)) { groupRecs[cKey] = thisGroup; }
     }
   }
   // hierarchy now contains every group with children
@@ -2451,7 +2462,7 @@ export async function getGroupHierarchy(pClient_id, options) {
           hierarchy[thisGroup.belongs_to] = {};
           hierarchy[thisGroup.belongs_to][thisGroup.group_id] = withChildren;
         };
-        nameObj[thisGroup.group_id] = thisGroup.name;
+        nameObj[thisGroup.group_id] = thisGroup.name || thisGroup.group_name || thisGroup.group_id;
         messagingObj[thisGroup.group_id] = [];
         if (thisGroup.common_activities && (thisGroup.common_activities.length > 0)) {
           // eslint-disable-next-line

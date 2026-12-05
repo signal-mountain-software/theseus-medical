@@ -86,3 +86,29 @@ it('omits the eyeball icon on top-level rows, where it could never toggle anythi
   const selectionRootRow = rootRows[rootRows.length - 1].closest('div');
   expect(selectionRootRow.querySelector('svg')).toBeNull();
 });
+
+it('aligns leaf and parent labels and removes extra indentation in group picker mode', () => {
+  const hierarchy = [
+    { id: '__TOP__', name: 'Client', level: 0, selectable: false },
+    { id: 'parent', name: 'Parent', belongs_to: '__TOP__', level: 1, selectable: false },
+    { id: 'child', name: 'Child', belongs_to: 'parent', level: 2, selectable: true },
+    { id: 'leaf', name: 'Leaf', belongs_to: '__TOP__', level: 1, selectable: true }
+  ];
+  render(<GroupAssignments
+    currentValues={{ peopleRec: { groups: [] } }}
+    reactData={{ groupObj: { adminHierarchy: hierarchy, publicGroups: {} } }}
+    groupPicker={{
+      accessibleIds: new Set(['parent', 'child', 'leaf']),
+      nonLeafIds: new Set(['__TOP__', 'parent']),
+      unavailableIds: [],
+      onToggle: jest.fn()
+    }}
+  />);
+  const parentRow = screen.getByText('Parent').parentElement;
+  const leafRow = screen.getByText('Leaf').parentElement;
+  expect(parentRow.style.marginLeft).toBe(leafRow.style.marginLeft);
+  expect(parentRow.firstChild.style.width).toBe(leafRow.firstChild.style.width);
+  expect(screen.queryByLabelText('Parent')).toBeNull();
+  expect(screen.getByLabelText('Leaf')).toBeInTheDocument();
+  expect(getComputedStyle(screen.getByText('Selected Groups').parentElement).paddingLeft).toBe('0px');
+});

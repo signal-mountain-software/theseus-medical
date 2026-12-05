@@ -41,6 +41,32 @@ Master accounts can also edit an existing Function's target and params from
 its menu-item editor. Activity-based functions and one-tap messages retain
 their separate editing behavior.
 
+## Account Types and Authorization Codes
+
+Add a Function menu item with target `AccountAuthorizationManager` and params
+`{}` to manage account types and authorization codes for the active client.
+Set the menu item's visibility appropriately for administrators.
+
+Account types are entries in the `new_account_form` customization. Each has a
+description, person type, accessible default groups, and an active form; the
+form selector can also create a new form. Authorization codes are individual
+`PreAuthorization` records. Codes are case-insensitive; new and renamed codes
+are stored lowercase. Renaming invalidates previously shared codes and links;
+uses already in progress may not be recorded.
+Select a code in the left-hand list to assign account types on the right, then
+save the code. Account types can be created or edited in their own dialog
+without losing an in-progress code draft.
+Default groups are selected in the same expandable hierarchy used by People
+Maintenance. Select leaf groups; their ancestors are included automatically and
+removed when no selected descendants remain. Changes are saved with the
+account type, not to a person.
+New codes default to `one_time_use: false`; existing values are preserved when
+editing or renaming and can be changed directly in the database if needed.
+
+On save, a missing or empty `multiples` policy defaults to `prohibited`;
+existing values are retained. Redemption of multiple account types is not yet
+supported. Use a single account type for codes needed now.
+
 ## Administration Menu Items
 
 Administrators, support staff, and master accounts can add an **Admin item**

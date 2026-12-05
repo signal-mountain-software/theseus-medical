@@ -98,6 +98,7 @@ import QuickSearch from './QuickSearch';
 import { stringToColor, s3 } from '../../util/AVAUtilities';
 import FormManagement from '../dialogs/FormManagement';
 import FormBuilder from '../dialogs/FormBuilder';
+import AccountAuthorizationManager from '../dialogs/AccountAuthorizationManager';
 import FormFillB from '../forms/FormFillB';
 import ClientMaintenance from '../dialogs/ClientMaintenance';
 import MessageForm from '../forms/MessageForm';
@@ -3044,6 +3045,7 @@ export default ({ start_at }) => {
     ClientMaintenance,
     FormManagement,
     FormBuilder,
+    AccountAuthorizationManager,
     FormFillB,
     MessageForm,
     ShowGroup,

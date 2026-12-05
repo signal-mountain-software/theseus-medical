@@ -633,7 +633,7 @@ describe('form_id delegation to FormFillB', () => {
       TableName: 'People', Key: { person_id: 'test-id' }, UpdateExpression: 'REMOVE #pending'
     }));
     expect(dbClient.update).toHaveBeenCalledWith(expect.objectContaining({
-      TableName: 'PreAuthorization'
+      TableName: 'PreAuthorization', ConditionExpression: 'attribute_exists(preauth_key)'
     }));
     expect(existingPerson.quickadd_incomplete).toBeUndefined();
   });
