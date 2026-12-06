@@ -126,8 +126,9 @@ export default function AccountAuthorizationManager({ onClose }) {
   const [loaded, setLoaded] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const savingRef = React.useRef(false);
+  const formIds = new Set(forms.map(form => form.form_id));
   let createFormValue = '__create_new_form__';
-  while (forms.some(form => form.form_id === createFormValue) || accountDraft?.formId === createFormValue) {
+  while (formIds.has(createFormValue) || accountDraft?.formId === createFormValue) {
     createFormValue += '_';
   }
 
