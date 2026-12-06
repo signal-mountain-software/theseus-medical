@@ -255,6 +255,10 @@ session fields are retained when account setup finishes. New placeholders remain
 marked incomplete until setup succeeds; an abandoned placeholder reserves its
 user ID and requires support to resolve if encountered in a later lookup.
 A form-backed configuration does not need a `field_list`.
+New form-backed accounts first show **Choose a User ID**; leaving it blank
+generates an ID. Existing accounts retain their ID and do not show that prompt.
+Legacy `field_list` account types only offer a User ID choice when the list
+includes `*user_id`; without it, the ID is generated automatically.
 
 ## Form Group Removals
 
@@ -298,6 +302,38 @@ a failure can leave partially applied removals.
 
 ## Login Account-Creation Authorization
 
+The identifier prompt always offers **Sign In** and **Create Account**.
+A recognized User ID follows normal sign-in, or tells a create-account user
+to sign in instead. Email and phone entries are checked against PeopleAccounts.
+Email/phone sign-in shows the same conditional-send confirmation and code-entry
+screens for known and unknown contacts. Unknown contacts receive no code and
+cannot pass verification. Lookup/delivery errors are logged, but do not disclose
+contact existence on these screens. Known contacts still require successful TFA
+before account selection, including clients with `no_tfa`. Returning from code
+entry invalidates pending requests so late delivery cannot affect another attempt.
+Recognized User IDs retain their existing password/login path.
+
+Create Account with a known contact requires successful TFA before additional-account
+creation. The code is sent through the normal
+`sendMessages`/Mailman path using a matching People record and delivery method.
+An account is chosen only if its delivery contact matches the entered contact.
+
+After verification, sign-in users choose their matching account. Create-account
+users with matching accounts can return, sign in, or create an additional
+account. Unknown contacts instead require re-entry of the email or phone before
+new-account authorization, with email case/whitespace and phone formatting
+normalized for comparison. Re-entry checks typing, not contact ownership.
+The Create Account screens still differ for known/unknown contacts and disclose
+contact existence; this trade-off is accepted for that workflow.
+
+After creating accounts, the user returns to the sign-in prompt without an
+automatic `?user=` login. New accounts created without prior TFA have
+`SessionsV2.require_contact_verification` set to true. Their first sign-in
+requires TFA even when entering a User ID or using a client with `no_tfa`;
+URL/cookie automatic login is blocked until verification. The flag is cleared
+only after successful TFA and a successful session update. Other existing
+URL/cookie sign-in behavior is unchanged.
+
 LoginModuleV2 always opens the authorization-code step for new accounts.
 When `client_style.preAuth.require_pre_auth` is truthy, a code must be entered
 manually, and the instructions name the client to contact for help.
@@ -307,6 +343,24 @@ the current client's PreAuthorization records and passes the matched code to
 QuickAdd through the existing `login_preauth` flow. It does not create an
 account without a valid code. Missing or unrecognized defaults show a warning
 and leave the user at the prompt to enter a valid code.
+
+`PreAuthorization.preauth_data.account_type` accepts a string or an array of
+strings. One type is applied directly; multiple types use QuickAdd's existing
+account-type selector, limited to those authorized types. Seeded answers,
+group assignments, and code-use tracking are retained after selection.
+
+Form-backed account creation pre-creates People and SessionsV2 records before
+opening FormFillB. The primary new account's People record includes the login
+email in `contact_info.email.address` or the normalized phone number in
+`contact_info.cell.number`, whether or not pre-creation TFA was required.
+FormFillB can load this contact, and changes made in the form are retained.
+The login contact is not copied to subsequent family-member accounts.
+If the session has no user or no `account_class`, FormFillB
+uses a local user view with `account_class: "local"` without changing the shared
+session or granting administrative access. If the session itself is missing,
+FormFillB uses the request's client and person IDs for its local session view.
+
+No direct-contact Mailman route or temporary People record for code delivery is needed.
 
 ## Available Scripts
 

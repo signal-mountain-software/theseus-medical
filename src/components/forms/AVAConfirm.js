@@ -26,7 +26,7 @@ const useStyles = makeStyles(theme => ({
   },
 }));
 
-export default ({ promptText, cancelText = 'Cancel', confirmText = 'Confirm', onCancel, onConfirm, options = {} }) => {
+export default ({ promptText, cancelText = 'Cancel', confirmText = 'Confirm', additionalText, onCancel, onConfirm, onAdditional, disabled = false, children, options = {} }) => {
 
   const AVAButton = {
     margin: '8px',
@@ -201,13 +201,14 @@ export default ({ promptText, cancelText = 'Cancel', confirmText = 'Confirm', on
             : null)
         ))}
       </Box>
+      {children}
       <Box display='flex'
         sx={{
           p: '16px',
           borderRadius: '0 0 30px 30px',
           bgcolor: options.bgColor,
         }}
-        flexDirection='row' justifyContent='space-between' alignItems='center' >
+        flexDirection='row' flexWrap={additionalText ? 'wrap' : undefined} justifyContent='space-between' alignItems='center' >
         {(cancelText !== '*none*') &&
           <Button
             style={
@@ -219,10 +220,16 @@ export default ({ promptText, cancelText = 'Cancel', confirmText = 'Confirm', on
             }
             startIcon={<GoBackIcon />}
             size='small'
+            disabled={disabled}
             onClick={() => {
               onCancel();
             }}>
             {cancelText}
+          </Button>
+        }
+        {additionalText &&
+          <Button style={AVAButton} size='small' disabled={disabled} onClick={onAdditional}>
+            {additionalText}
           </Button>
         }
         {(confirmText !== '*none*') &&
@@ -236,6 +243,7 @@ export default ({ promptText, cancelText = 'Cancel', confirmText = 'Confirm', on
             }
             startIcon={<CheckIcon />}
             size='small'
+            disabled={disabled}
             onClick={() => {
               onConfirm();
             }}>

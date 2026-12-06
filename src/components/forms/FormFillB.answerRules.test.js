@@ -8,10 +8,17 @@ import { sendMessages } from '../../util/AVAMessages';
 import { createNotification } from '../../util/AVANotifications';
 import { putTask } from '../../util/AVATasks';
 
+let mockUser;
+let mockSession;
+beforeEach(() => {
+  mockUser = { account_class: 'admin', customizations: {} };
+  mockSession = { client_id: 'client', patient_id: 'person', client_style: {}, client_name: 'Client' };
+});
+
 jest.mock('../../hooks/useSession', () => () => ({
   state: {
-    user: { account_class: 'admin', customizations: {} },
-    session: { client_id: 'client', patient_id: 'person', client_style: {}, client_name: 'Client' },
+    user: mockUser,
+    session: mockSession,
     patient: { name: { first: 'Test', last: 'Person' } },
   },
   dispatch: jest.fn(),
@@ -72,6 +79,69 @@ const form = {
 };
 
 const inputFor = (text, index = 0) => screen.getAllByText(text)[index].closest('p').parentElement.querySelector('input,textarea');
+
+it.each([
+  [undefined, undefined],
+  [null, undefined],
+  [undefined, { account_class: 'admin' }],
+])('opens and saves an account form with session=%s and user=%s using the request IDs', async (session, user) => {
+  mockSession = session;
+  mockUser = user;
+  updateDocument.mockClear();
+  const accountForm = {
+    ...form,
+    sections: [{ section_name: 'Account Information', fields: ['a'] }],
+    fields: { a: { type: 'text', prompt: 'Account name' } },
+  };
+  render(<FormFillB request={{ form_id: 'form', person_id: 'person', client_id: 'new-client', previewFormRec: accountForm }} onClose={jest.fn()} />);
+  await screen.findByText('Account name');
+  fireEvent.blur(inputFor('Account name'), { target: { value: 'New account' } });
+  fireEvent.click(screen.getByText('Save/Continue'));
+  await screen.findByText('Your form has been saved.');
+  expect(updateDocument).toHaveBeenCalledWith(expect.objectContaining({
+    docData: expect.objectContaining({
+      client_id: 'new-client',
+      pertains_to: 'person',
+      document_id: expect.stringMatching(/^person_form_/),
+      field_values: expect.objectContaining({ a: 'New account' }),
+    }),
+  }));
+  expect(mockSession).toBe(session);
+});
+
+it.each([
+  [undefined, true, false, false],
+  [null, true, false, false],
+  [{}, true, false, false],
+  [{ account_class: 'admin' }, false, true, true],
+  [{ account_class: 'support' }, false, false, true],
+])('uses local access when the session user is %s while preserving existing privileges', async (user, local, admin, support) => {
+  mockUser = user;
+  const originalUser = user ? { ...user } : user;
+  const accountForm = {
+    ...form,
+    sections: [
+      { section_name: 'Account Information', fields: ['a'] },
+      { section_name: 'Local Information', fields: ['b'], show_if: [{ currentUser_audience: true, audience: ['local'] }] },
+      { section_name: 'Admin Information', fields: ['c'], show_if: [{ currentUser_audience: true, audience: ['admin'] }] },
+      { section_name: 'Support Information', fields: ['d'], show_if: [{ currentUser_audience: true, audience: ['support'] }] },
+    ],
+    fields: {
+      a: { type: 'text', prompt: 'Account name' },
+      b: { type: 'text', prompt: 'Local question' },
+      c: { type: 'text', prompt: 'Admin question' },
+      d: { type: 'text', prompt: 'Support question' },
+    },
+  };
+  render(<FormFillB request={{ form_id: 'form', person_id: 'person', previewFormRec: accountForm }} onClose={jest.fn()} />);
+  await screen.findByText('Account name');
+  await wait(() => {
+    expect(!!screen.queryByText('Local question')).toBe(local);
+    expect(!!screen.queryByText('Admin question')).toBe(admin);
+    expect(!!screen.queryByText('Support question')).toBe(support);
+  });
+  expect(mockUser).toEqual(originalUser);
+});
 
 it.each([false, true])('batches final form messages and surfaces partial failure=%s', async fail => {
   const originalPut = dbClient.put.getMockImplementation();

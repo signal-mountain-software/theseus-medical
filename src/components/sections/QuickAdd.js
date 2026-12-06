@@ -68,7 +68,7 @@ import React from 'react';
 import useSession from '../../hooks/useSession';
 import { useCookies } from 'react-cookie';
 
-import { deepCopy, titleCase, getDb, putDb, isEmpty, uuid, recordExists, dbClient, isObject, makeArray } from '../../util/AVAUtilities';
+import { deepCopy, titleCase, getDb, putDb, isEmpty, uuid, recordExists, dbClient, isObject, makeArray, validatePhone } from '../../util/AVAUtilities';
 import { getGroupAccess, addMember } from '../../util/AVAGroups';
 import { buildPersonSearchData } from '../../util/AVAPeople';
 import { makeDate } from '../../util/AVADateTime';
@@ -190,6 +190,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
     preauth_code_prompt: 'Enter your authorization code', // label from client_style
     preauth_code_input: '',       // user input on prompt_for_preauth_code stage
     matched_preauth_rec: null,    // PreAuthorization record found; held until account is written
+    pending_preauth_selection: null,
     // person_id of existing account found in code-mode name lookup - OR seeded directly from
     // options.preauth_person_id when the caller already knows who this is (e.g. LoginModuleV2's
     // "Register for another session" menu action or a ?redeem= deep link, both invoked only
@@ -308,10 +309,9 @@ export default ({ onClose, options = {}, new_account_form }) => {
 
       // Determine initial stage based on how QuickAdd was invoked
       // - url_parameter (?create=client_id): start with name verification to prevent duplicates
-      // - login_preauth (from LoginModuleV2's original preauth flow), menu_redeem (the "Register
-      //   for another session" menu action), and deep_link_redeem (a ?redeem= URL): identity is
-      //   already verified (TFA at login, or simply already being logged in), so skip the
-      //   name-verification stage entirely and apply the code directly
+      // - login_preauth: contact matching/confirmation was handled by LoginModuleV2
+      // - menu_redeem and deep_link_redeem: the user is already logged in
+      // These sources skip name verification and apply the code directly.
       // - otherwise: normal admin use, skip directly to account type selection
       const invokedViaUrl = options.source === 'url_parameter';
       const invokedViaLoginPreauth = ['login_preauth', 'menu_redeem', 'deep_link_redeem'].includes(options.source);
@@ -658,6 +658,14 @@ export default ({ onClose, options = {}, new_account_form }) => {
 
   const handleAccountTypeChange = async (event) => {
     const selectedType = event.target.value;
+    const preauthSelection = reactData.pending_preauth_selection
+      || (reactData.current_member_index === 0 && reactData.matched_preauth_rec
+        ? { record: reactData.matched_preauth_rec, existingPersonId: reactData.updating_existing_person_id } : null);
+    if (preauthSelection) {
+      const { record, existingPersonId } = preauthSelection;
+      await applyPreAuthResult(record, existingPersonId, selectedType);
+      return;
+    }
     const selectedConfig = reactData.new_account_prompts.find(prompt => prompt.account_type === selectedType);
 
     setReactData(prev => ({
@@ -714,6 +722,9 @@ export default ({ onClose, options = {}, new_account_form }) => {
         resolvedUserId = uuid();
       }
 
+      const member = { index: reactData.current_member_index };
+      const email = getInitialCreationContact(member, 'email');
+      const phone = getInitialCreationContact(member, 'phone');
       await dbClient.transactWrite({
         TransactItems: [
           { Put: {
@@ -722,6 +733,12 @@ export default ({ onClose, options = {}, new_account_form }) => {
               person_id: resolvedUserId,
               client_id: reactData.client_id,
               quickadd_incomplete: true,
+              ...(email || phone ? {
+                contact_info: {
+                  ...(email ? { email: { address: email } } : {}),
+                  ...(phone ? { cell: { number: phone } } : {})
+                }
+              } : {}),
               ...(reactData.parsed_first_name || reactData.parsed_last_name ? {
                 name: { first: reactData.parsed_first_name || '', last: reactData.parsed_last_name || '' }
               } : {})
@@ -730,7 +747,11 @@ export default ({ onClose, options = {}, new_account_form }) => {
           } },
           { Put: {
             TableName: 'SessionsV2',
-            Item: { session_id: resolvedUserId, client_id: reactData.client_id },
+            Item: {
+              session_id: resolvedUserId,
+              client_id: reactData.client_id,
+              ...(options.require_contact_verification === true ? { require_contact_verification: true } : {})
+            },
             ConditionExpression: 'attribute_not_exists(session_id)'
           } },
         ]
@@ -1428,17 +1449,26 @@ export default ({ onClose, options = {}, new_account_form }) => {
    * Apply a successful PreAuthorization record:
    * - Extracts account_type from preauth_data
    * - Seeds field_values with the remaining preauth_data keys
-   * - Skips select_account_type and transitions directly to fill_fields
+   * - Offers authorized account types when the code lists more than one
    *
    * existingPersonId (when set) is the resolved person_id for an existing-account match - passed
    * explicitly rather than read back from reactData.updating_existing_person_id, since the
    * updateReactData call that sets it (just before this is invoked) isn't guaranteed to have been
    * applied yet when this reads it.
    */
-  const applyPreAuthResult = async (preAuthRec, existingPersonId = null) => {
+  const applyPreAuthResult = async (preAuthRec, existingPersonId = null, selectedAccountType = null) => {
     const preauthData = preAuthRec.preauth_data || {};
-    const accountType = preauthData.account_type || '';
-    if (reactData.supplied_account_config && accountType !== reactData.supplied_account_config.account_type) {
+    const rawTypes = preauthData.account_type;
+    const types = Array.isArray(rawTypes) ? rawTypes : rawTypes ? [rawTypes] : [];
+    if (!types.length || types.some(type => typeof type !== 'string' || !type.trim())) {
+      showAlert({
+        severity: 'error', title: 'Authorization Error',
+        message: 'This authorization code is missing a valid account type. Please contact support.', autoHide: false
+      });
+      return;
+    }
+    const accountTypes = [...new Set(types.map(type => type.trim()))];
+    if (reactData.supplied_account_config && !accountTypes.includes(reactData.supplied_account_config.account_type)) {
       showAlert({
         severity: 'error',
         title: 'Authorization Error',
@@ -1449,6 +1479,35 @@ export default ({ onClose, options = {}, new_account_form }) => {
     }
     // Search unfiltered prompts so admin-restricted types still work
     const allPrompts = reactData.all_account_prompts || reactData.new_account_prompts || [];
+    const unavailableType = accountTypes.find(type => !allPrompts.some(p => p.account_type === type));
+    if (unavailableType) {
+      showAlert({
+        severity: 'error', title: 'Authorization Error',
+        message: `This authorization code specifies account type "${unavailableType}", which is not available for this client. Please contact support.`,
+        autoHide: false
+      });
+      return;
+    }
+    const accountType = selectedAccountType || reactData.supplied_account_config?.account_type
+      || (accountTypes.length === 1 ? accountTypes[0] : null);
+    if (!accountType) {
+      updateReactData({
+        new_account_prompts: accountTypes.map(type => allPrompts.find(p => p.account_type === type)),
+        selected_account_type: '',
+        selected_account_config: null,
+        pending_preauth_selection: { record: preAuthRec, existingPersonId },
+        stage: 'select_account_type',
+        alert: false
+      }, true);
+      return;
+    }
+    if (!accountTypes.includes(accountType)) {
+      showAlert({
+        severity: 'error', title: 'Authorization Error',
+        message: 'This account type is not allowed by the authorization code.', autoHide: false
+      });
+      return;
+    }
     const selectedConfig = allPrompts.find(p => p.account_type === accountType) || null;
 
     // Fatal: account_type is required for the create-account flow
@@ -1476,13 +1535,15 @@ export default ({ onClose, options = {}, new_account_form }) => {
       loading_fields: false,
       stage: 'fill_fields',
       matched_preauth_rec: preAuthRec,
+      pending_preauth_selection: null,
+      ...(selectedConfig.form_id && !existingPersonId
+        ? { pendingFormIdUserIdChoice: { form_id: selectedConfig.form_id } } : {}),
       alert: false,
       ...(seedValues.first_name ? { parsed_first_name: seedValues.first_name } : {}),
       ...(seedValues.last_name  ? { parsed_last_name:  seedValues.last_name  } : {}),
     }, true);
 
     if (selectedConfig.form_id && !existingPersonId) {
-      updateReactData({ pendingFormIdUserIdChoice: { form_id: selectedConfig.form_id } }, true);
       return;
     }
 
@@ -2303,6 +2364,9 @@ export default ({ onClose, options = {}, new_account_form }) => {
         sessionRecord.requirePassword = true;
         sessionRecord.forceSetPassword = false;
       }
+      if (options.require_contact_verification === true && (!member.is_existing_account || member.new_form_account)) {
+        sessionRecord.require_contact_verification = true;
+      }
 
       console.log('Saving SessionsV2 record:', sessionRecord);
 
@@ -2315,7 +2379,9 @@ export default ({ onClose, options = {}, new_account_form }) => {
           .map(([key, value], index) => {
             names[`#field${index}`] = key;
             values[`:value${index}`] = value;
-            return `#field${index} = if_not_exists(#field${index}, :value${index})`;
+            return key === 'require_contact_verification'
+              ? `#field${index} = :value${index}`
+              : `#field${index} = if_not_exists(#field${index}, :value${index})`;
           });
         await dbClient.update({
           TableName: 'SessionsV2',
@@ -2394,6 +2460,13 @@ export default ({ onClose, options = {}, new_account_form }) => {
    * @param {Object} member - Family member object with proposed_user_id and field_values
    * @returns {Promise<boolean>} - Success status
    */
+  const getInitialCreationContact = (member, type) => {
+    if (member.index !== 0 || options.contact_type !== type) return '';
+    const value = String(options.contact_value || '').trim();
+    if (!value) return '';
+    return type === 'phone' ? validatePhone(value).dial : value;
+  };
+
   const savePeopleRecord = async (member) => {
     try {
       const configuredPersonType = getConfiguredPersonType(member.account_config);
@@ -2508,8 +2581,8 @@ export default ({ onClose, options = {}, new_account_form }) => {
           existingRecord.account_type = member.account_type;
           existingRecord.created_on = existingRecord.created_on || existingRecord.last_update;
           existingRecord.groups = [...new Set(['__TOP__', 'ALL', ...(existingRecord.groups || [])])];
-          const email = existingRecord.contact_info?.email?.address || existingRecord.messaging?.email;
-          const cell = existingRecord.contact_info?.cell?.number || existingRecord.messaging?.sms;
+          const email = existingRecord.contact_info?.email?.address || existingRecord.messaging?.email || getInitialCreationContact(member, 'email');
+          const cell = existingRecord.contact_info?.cell?.number || existingRecord.messaging?.sms || getInitialCreationContact(member, 'phone');
           if (email || cell) {
             existingRecord.contact_info = existingRecord.contact_info || {};
             existingRecord.messaging = existingRecord.messaging || {};
@@ -2608,8 +2681,8 @@ export default ({ onClose, options = {}, new_account_form }) => {
       const groups = [...new Set(["__TOP__", "ALL", ...defaultGroups, ...selectedGroups, ...preauthGroups])];
 
       // Extract contact info for preferred methods
-      const email = fieldValues.email || fieldValues.eMail || fieldValues['e-Mail'] || fieldValues.email_address || fieldValues['email address'] || '';
-      const phone = fieldValues.phone || fieldValues.phone_number || fieldValues['phone number'] || '';
+      const email = fieldValues.email || fieldValues.eMail || fieldValues['e-Mail'] || fieldValues.email_address || fieldValues['email address'] || getInitialCreationContact(member, 'email');
+      const phone = fieldValues.phone || fieldValues.phone_number || fieldValues['phone number'] || getInitialCreationContact(member, 'phone');
       const cell = fieldValues.cell || fieldValues.cell_phone || fieldValues['cell phone'] || phone;
 
       // Convert phone numbers to storage format (+12223334444)

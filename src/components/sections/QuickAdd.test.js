@@ -40,6 +40,7 @@ jest.mock('../../util/AVAUtilities', () => ({
   titleCase: value => String(value).replace(/\b\w/g, c => c.toUpperCase()),
   isEmpty: value => !value,
   uuid: () => 'test-id',
+  validatePhone: value => ({ dial: `+1${value.replace(/\D/g, '').slice(-10)}` }),
   recordExists: value => !!(value?.Item || value?.Items?.length),
   getDb: jest.fn(),
   putDb: jest.fn(),
@@ -140,6 +141,10 @@ beforeEach(() => {
           record[key] = request.ExpressionAttributeValues[value];
         }
       });
+      const directAssignments = [...request.UpdateExpression.matchAll(/(#\w+) = (:\w+)(?=,|$)/g)];
+      directAssignments.forEach(([, name, value]) => {
+        record[request.ExpressionAttributeNames[name]] = request.ExpressionAttributeValues[value];
+      });
       sessionRecords[id] = record;
     }
     return {};
@@ -147,9 +152,98 @@ beforeEach(() => {
   jest.spyOn(console, 'log').mockImplementation(() => {});
 });
 
+it('marks a new unverified legacy account as requiring first-login contact verification', async () => {
+  const view = render(<QuickAdd onClose={onClose} options={{
+    source: 'login_preauth', preauth_code: 'test-code', require_contact_verification: true,
+    contact_type: 'email', contact_value: 'amy@example.com'
+  }} />);
+  await view.findByText('First Name', { selector: 'label' });
+  fireEvent.click(view.getByText('Save and Continue'));
+  fireEvent.click(await view.findByText('Save Data'));
+  await wait(() => expect(onClose).toHaveBeenCalled());
+  expect(putDb).toHaveBeenCalledWith(expect.objectContaining({
+    TableName: 'SessionsV2', Item: expect.objectContaining({ require_contact_verification: true })
+  }));
+  expect(putDb).toHaveBeenCalledWith(expect.objectContaining({
+    TableName: 'People', Item: expect.objectContaining({ contact_info: { email: { address: 'amy@example.com' } } })
+  }));
+});
+
+it('preserves required first-login verification when a new form writes session defaults', async () => {
+  const view = render(<QuickAdd onClose={onClose}
+    new_account_form={{ ...config, form_id: 'test_form' }}
+    options={{
+      source: 'login_preauth', preauth_code: 'test-code', require_contact_verification: true,
+      contact_type: 'email', contact_value: 'amy@example.com'
+    }} />);
+  await view.findByText('Choose a User ID');
+  fireEvent.click(view.getByText('Continue'));
+  await view.findByTestId('form-fill-mock');
+  expect(sessionRecords['test-id'].require_contact_verification).toBe(true);
+  sessionRecords['test-id'].require_contact_verification = false;
+  fireEvent.click(view.getByText('Complete Form Fill'));
+  fireEvent.click(await view.findByText('Save Data'));
+  await wait(() => expect(onClose).toHaveBeenCalled());
+  expect(sessionRecords['test-id'].require_contact_verification).toBe(true);
+  expect(existingPerson.contact_info.email.address).toBe('amy@example.com');
+});
+
 afterEach(() => {
   cleanup();
   jest.restoreAllMocks();
+});
+
+it.each(['caregiver', ['caregiver']])('applies a single authorized account type directly (%j)', async accountType => {
+  dbClient.query.mockImplementation(() => ({ promise: async () => ({ Items: [{
+    preauth_key: 'test-code', preauth_data: { account_type: accountType, first_name: 'Amy' }
+  }] }) }));
+  const view = render(<QuickAdd onClose={onClose} options={{ source: 'login_preauth', preauth_code: 'test-code' }} />);
+  const label = await view.findByText('First Name', { selector: 'label' });
+  expect(label.parentElement.querySelector('input').value).toBe('Amy');
+  expect(view.queryByText('Choose the type of account to create:')).toBeNull();
+});
+
+it('offers only authorized account types and retains seeds when a form-backed type is chosen', async () => {
+  const formConfig = { ...config, account_type: 'resident', form_id: 'resident-form', field_list: undefined };
+  const otherConfig = { ...config, account_type: 'unrelated' };
+  useSession.mockImplementation(() => ({
+    state: { session: { client_id: 'test', new_account_form: [config, formConfig, otherConfig] }, user: { account_class: 'admin' } }
+  }));
+  const preauthData = { account_type: ['caregiver', 'resident'], first_name: 'Amy', last_name: 'Smith', groups: ['special'] };
+  dbClient.query.mockImplementation(() => ({ promise: async () => ({ Items: [{ preauth_key: 'test-code', preauth_data: preauthData }] }) }));
+  const view = render(<QuickAdd onClose={onClose} options={{ source: 'login_preauth', preauth_code: 'test-code' }} />);
+  await view.findByText('Choose the type of account to create:');
+  expect(view.getAllByRole('radio')).toHaveLength(2);
+  expect(view.queryByText('Unrelated')).toBeNull();
+  userEvent.click(view.getByRole('radio', { name: 'Resident' }));
+  await view.findByText('Choose a User ID');
+  fireEvent.click(view.getByText('Continue'));
+  const request = JSON.parse((await view.findByTestId('form-fill-request')).textContent);
+  expect(request).toMatchObject({
+    form_id: 'resident-form', initialFieldValues: { first_name: 'Amy', last_name: 'Smith' }
+  });
+  expect(preauthData.account_type).toEqual(['caregiver', 'resident']);
+});
+
+it('retains seeds and code usage when a legacy type is selected from a code array', async () => {
+  const secondConfig = { ...config, account_type: 'visitor' };
+  useSession.mockImplementation(() => ({
+    state: { session: { client_id: 'test', new_account_form: [config, secondConfig] }, user: { account_class: 'admin' } }
+  }));
+  dbClient.query.mockImplementation(() => ({ promise: async () => ({ Items: [{
+    preauth_key: 'test-code', preauth_data: { account_type: ['caregiver', 'visitor'], first_name: 'Amy', last_name: 'Smith', groups: ['special'] }
+  }] }) }));
+  const view = render(<QuickAdd onClose={onClose} options={{ source: 'login_preauth', preauth_code: 'test-code' }} />);
+  await view.findByText('Choose the type of account to create:');
+  userEvent.click(view.getByRole('radio', { name: 'Visitor' }));
+  await view.findByText('First Name', { selector: 'label' });
+  fireEvent.click(view.getByText('Save and Continue'));
+  fireEvent.click(await view.findByText('Save Data'));
+  await wait(() => expect(onClose).toHaveBeenCalled());
+  expect(putDb).toHaveBeenCalledWith(expect.objectContaining({ TableName: 'People', Item: expect.objectContaining({
+    account_type: 'visitor', name: { first: 'Amy', last: 'Smith' }, groups: expect.arrayContaining(['special'])
+  }) }));
+  expect(dbClient.update).toHaveBeenCalledWith(expect.objectContaining({ TableName: 'PreAuthorization' }));
 });
 
 async function collectNewPerson() {
@@ -792,6 +886,32 @@ describe('form_id delegation for brand-new accounts (User ID prompt)', () => {
   function newAccountFormIdConfig(overrides = {}) {
     return { ...config, account_type: 'caregiver', form_id: 'test_form', default_groups: ['caregivers'], ...overrides };
   }
+
+  it.each([
+    ['email', ' Amy@Example.com ', { email: { address: 'Amy@Example.com' } }, true],
+    ['email', ' Amy@Example.com ', { email: { address: 'Amy@Example.com' } }, false],
+    ['phone', '(423) 555-0123', { cell: { number: '+14235550123' } }, true],
+    ['phone', '(423) 555-0123', { cell: { number: '+14235550123' } }, false],
+  ])('seeds the shell People record with login %s %s as %j before FormFillB (verification required=%s)', async (type, value, contactInfo, verificationRequired) => {
+    const view = render(<QuickAdd onClose={onClose} new_account_form={newAccountFormIdConfig()} options={{
+      source: 'login_preauth', preauth_code: 'test-code',
+      contact_type: type, contact_value: value, require_contact_verification: verificationRequired,
+    }} />);
+    await view.findByText('Choose a User ID');
+    fireEvent.click(view.getByText('Continue'));
+    await view.findByTestId('form-fill-mock');
+    expect(existingPerson.contact_info).toEqual(contactInfo);
+    expect(JSON.parse(view.getByTestId('form-fill-request').textContent).person_id).toBe(existingPerson.person_id);
+
+    const editedContact = type === 'email'
+      ? { email: { address: 'updated@example.com' } }
+      : { cell: { number: '+14235550456' } };
+    existingPerson.contact_info = editedContact;
+    fireEvent.click(view.getByText('Complete Form Fill'));
+    fireEvent.click(await view.findByText('Save Data'));
+    await wait(() => expect(onClose).toHaveBeenCalled());
+    expect(existingPerson.contact_info).toEqual(editedContact);
+  });
 
   it.each([
     ['manual', {}],

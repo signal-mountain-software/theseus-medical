@@ -306,7 +306,7 @@ export default ({ request = {}, onClose }) => {
   const AVAClass = AVAclasses();
   const signatureRef = [React.useRef(null), React.useRef(null), React.useRef(null)];
 
-  const { state, dispatch } = useSession();
+  const { state: sessionState, dispatch } = useSession();
   const { state: darkModeState } = useDarkMode();
   const isDarkMode = darkModeState?.mode === 'dark';
 
@@ -429,6 +429,13 @@ export default ({ request = {}, onClose }) => {
   else {
     options = Object.assign({}, request);
   }
+
+  // Account-creation forms can open before there is a signed-in user or session.
+  const state = sessionState.user?.account_class && sessionState.session ? sessionState : {
+    ...sessionState,
+    user: sessionState.user?.account_class ? sessionState.user : { ...sessionState.user, account_class: 'local' },
+    session: sessionState.session || { client_id: options.client_id, patient_id: options.person_id },
+  };
 
   const [play] = useSound(AVA_AlertSound, { volume: 1 });
 
