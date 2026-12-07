@@ -38,8 +38,17 @@ entry to preview its target and params, or select it to populate the editable
 fields. Copying does not change title, color, or access. Function creation is
 master-only; the new card's `available_to` rules determine who can see it.
 Master accounts can also edit an existing Function's target and params from
-its menu-item editor. Activity-based functions and one-tap messages retain
-their separate editing behavior.
+its menu-item editor. These fields are hidden for other account classes, items
+with an `activity` value, and MessageForm functions with a nonempty recipients
+array (which use the one-tap message editor instead).
+
+Master accounts can add an **Activity** item or change an existing activity
+item's code. The selector lists the client's `observation_form` and
+`multi_observation*` activities; a changed selection is revalidated before
+saving. Activity items remain function records with an `activity` code, and
+continue to launch `MultiObservationFormD` regardless of the activity's type.
+Existing unsupported codes remain unchanged unless replaced.
+The add and edit dialogs keep their headers and actions fixed while their content scrolls.
 
 ## Account Types and Authorization Codes
 
