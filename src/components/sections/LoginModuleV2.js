@@ -28,7 +28,7 @@ const CONTACT_SIGN_IN_TFA_MESSAGE = "If an account matches this information, you
 
 const LoginModuleV2 = ({
   branding = {},
-  initialStep = 'user',
+  initialStep = 'start',
   loading = false,
   errorText = '',
   onResolveIdentifier,
@@ -67,6 +67,7 @@ const LoginModuleV2 = ({
   const [pendingDirectLogin, setPendingDirectLogin] = React.useState(null);
   const [contactConfirmation, setContactConfirmation] = React.useState('');
   const [contactConfirmationError, setContactConfirmationError] = React.useState('');
+  const [accountCreationPending, setAccountCreationPending] = React.useState(false);
   const [loginIntent, setLoginIntent] = React.useState('sign-in');
   const [loginPrompt, setLoginPrompt] = React.useState(null);
   const [identifierBusy, setIdentifierBusy] = React.useState(false);
@@ -410,27 +411,34 @@ const LoginModuleV2 = ({
   };
 
   // Account creation still requires a valid code; optional pre-auth can use the client's default.
-  const handleCreateAccount = () => {
+  const handleCreateAccount = async (matches = pendingAccountMatches) => {
     setLoginPrompt(null);
     setAlertMessage('');
     setPreauthWarning('');
+    if (loginIntent === 'create-account') {
+      setAccountCreationPending(true);
+      setStep('user');
+      await handleSubmitPreAuthCode(!preauthRequired && !preauthInput.trim(), matches);
+      return;
+    }
     setPreauthInput('');
     setStep('preauth');
   };
 
   // Client scope for pre-auth lookup: prefer an already-established client (URL/session/cookie/pending match).
-  const getKnownClientIdForPreAuth = () => {
+  const getKnownClientIdForPreAuth = (matches = pendingAccountMatches) => {
     const urlParams = getUrlParams();
     return urlParams?.client || urlParams?.client_id || urlParams?.create
       || resolvedPerson?.client_id || resolvedSession?.client_id
-      || pendingMatchClientId
+      || matches?.[0]?.client_id || pendingMatchClientId
       || savedClientCookie?.client || savedClientCookie?.client_id
       || state?.session?.client_id
       || null;
   };
 
   const preauthRequired = !!clientStyle?.preAuth?.require_pre_auth;
-  const handleSubmitPreAuthCode = async (useDefault = false) => {
+  const loginBusy = loading || identifierBusy || preauthChecking;
+  const handleSubmitPreAuthCode = async (useDefault = false, matches = pendingAccountMatches) => {
     if (loading || preauthChecking || (useDefault && preauthRequired)) { return; }
     setPreauthWarning('');
     setAlertMessage('');
@@ -440,7 +448,7 @@ const LoginModuleV2 = ({
       return;
     }
     if (!normalizedCode) return;
-    const knownClientId = getKnownClientIdForPreAuth();
+    const knownClientId = getKnownClientIdForPreAuth(matches);
     if (useDefault && !knownClientId) {
       setPreauthWarning('Unable to determine the client for the default authorization code. Please enter a valid authorization code to continue.');
       return;
@@ -493,7 +501,7 @@ const LoginModuleV2 = ({
       preauth_code: matchedRec.preauth_key,
       // Contact matching and confirmation were handled here, not by QuickAdd.
       source: 'login_preauth',
-      ...(loginIntent === 'create-account' && pendingAccountMatches?.length === 0
+      ...(loginIntent === 'create-account' && matches?.length === 0
         ? { require_contact_verification: true } : {}),
       ...((contactType === 'email' || contactType === 'phone') ? { contact_type: contactType, contact_value: contactValue } : {})
     });
@@ -526,10 +534,12 @@ const LoginModuleV2 = ({
     setPendingDirectLogin(null);
     setContactConfirmation('');
     setContactConfirmationError('');
+    setAccountCreationPending(false);
     setLoginPrompt(null);
     setLoginIntent('sign-in');
     setPreauthInput('');
-    setStep('user');
+    setPreauthWarning('');
+    setStep('start');
   };
 
   const fetchSessionV2 = React.useCallback(async (sessionId) => {
@@ -968,7 +978,7 @@ const LoginModuleV2 = ({
         setResolvedSession(null);
         setResolvedPerson(null);
         setResolvedPatient(null);
-        setStep('user');
+        setStep('start');
         return;
       }
 
@@ -993,7 +1003,7 @@ const LoginModuleV2 = ({
         setResolvedSession(null);
         setResolvedPerson(null);
         setResolvedPatient(null);
-        setStep('user');
+        setStep('start');
         return;
       }
 
@@ -1001,7 +1011,7 @@ const LoginModuleV2 = ({
         removeCookie('AVAuser', { path: '/' });
         setUserId(candidateUserId);
         setAlertMessage('Please sign in to verify the contact information for your new account.');
-        setStep('user');
+        setStep('start');
         return;
       }
 
@@ -1085,8 +1095,8 @@ const LoginModuleV2 = ({
     setPendingMatchClientId(null);
     setPendingTfaContact('');
     setPendingDirectLogin(null);
-    setContactConfirmation('');
     setContactConfirmationError('');
+    setAccountCreationPending(false);
     setAccountCreated(false);
     setTfaCode('');
     setTfaInput('');
@@ -1106,15 +1116,6 @@ const LoginModuleV2 = ({
   const getAccountContact = (person, type) => type === 'email'
     ? person.contact_info?.email?.address || person.messaging?.email || person.contact_info?.alt_email?.address
     : person.contact_info?.cell?.number || person.messaging?.sms || person.contact_info?.alternate?.number;
-
-  const handleConfirmNewContact = () => {
-    const original = normalizeContact(userId, pendingMatchInputType);
-    if (!original || normalizeContact(contactConfirmation, pendingMatchInputType) !== original) {
-      setContactConfirmationError(`The ${pendingMatchInputType === 'email' ? 'e-Mail addresses' : 'phone numbers'} do not match. Please re-enter it.`);
-      return;
-    }
-    handleCreateAccount();
-  };
 
   const sendLoginTfaCode = async () => {
     if (loading || identifierBusyRef.current) return;
@@ -1185,16 +1186,17 @@ const LoginModuleV2 = ({
     }
   };
 
-  const stageContactPrompt = (matches, inputType, intent) => {
+  const stageContactPrompt = async (matches, inputType, intent) => {
     setPendingAccountMatches(matches);
     setPendingMatchInputType(inputType);
     setPendingMatchClientId(matches[0]?.client_id || null);
     setPendingTfaContact(userId.trim());
-    setLoginPrompt(intent === 'sign-in'
-      ? { kind: 'send-code', message: CONTACT_SIGN_IN_PROMPT }
-      : matches.length
-        ? { kind: 'send-code', message: `We will send a code to ${userId.trim()}.` }
-        : { kind: 'confirm-contact', message: `Please re-enter your ${inputType === 'email' ? 'e-Mail address' : 'phone number'} to confirm it before creating your account.` });
+    if (intent === 'create-account' && !matches.length) {
+      await handleCreateAccount(matches);
+    } else {
+      setLoginPrompt({ kind: 'send-code', message: intent === 'sign-in'
+        ? CONTACT_SIGN_IN_PROMPT : `We will send a code to ${userId.trim()}.` });
+    }
   };
 
   const proceedAfterAuth = async (personId, computedNextStep, inputType) => {
@@ -1212,8 +1214,27 @@ const LoginModuleV2 = ({
     setStep(computedNextStep);
   };
 
-  const handleSubmitUser = async (intent = 'sign-in') => {
-    if (loading || identifierBusyRef.current || !userId.trim()) return;
+  const handleSubmitUser = async (intent = loginIntent) => {
+    if (loading || identifierBusyRef.current || preauthChecking || !userId.trim()) return;
+    const inputType = detectInputType(userId);
+    if (intent === 'create-account' && (!['email', 'phone'].includes(inputType) || !normalizeContact(userId, inputType))) {
+      setAlertMessage('Please enter a valid e-Mail address or phone number.');
+      return;
+    }
+    if (intent === 'create-account') {
+      if (normalizeContact(contactConfirmation, inputType) !== normalizeContact(userId, inputType)) {
+        setContactConfirmationError(`The ${inputType === 'email' ? 'e-Mail addresses' : 'phone numbers'} do not match. Please re-enter it.`);
+        return;
+      }
+      if (preauthRequired && !preauthInput.trim()) {
+        setPreauthWarning('Please enter an authorization code to continue.');
+        return;
+      }
+      if (accountCreationPending) {
+        await handleCreateAccount();
+        return;
+      }
+    }
     useSessionPatientRef.current = false;
     setAccountCreated(false);
     if ((userId || '').trim().toLowerCase() === 'client') {
@@ -1231,7 +1252,6 @@ const LoginModuleV2 = ({
     setPendingAccountMatches(null);
     setPendingMatchClientId(null);
     setPendingDirectLogin(null);
-    setContactConfirmation('');
     setContactConfirmationError('');
     setTfaCode('');
     tfaRequestRef.current += 1;
@@ -1274,12 +1294,12 @@ const LoginModuleV2 = ({
         return;
       }
       const matches = resolved.matches || [];
-      stageContactPrompt(matches, resolved.inputType, intent);
+      await stageContactPrompt(matches, resolved.inputType, intent);
     } catch (error) {
       console.error('Unable to resolve sign-in identifier:', error);
       const inputType = detectInputType(userId);
       if (intent === 'sign-in' && ['email', 'phone'].includes(inputType) && normalizeContact(userId, inputType)) {
-        stageContactPrompt([], inputType, intent);
+        await stageContactPrompt([], inputType, intent);
       } else {
         setAlertMessage('Unable to check for an account right now. Please try again.');
       }
@@ -1525,31 +1545,13 @@ const LoginModuleV2 = ({
         <AVAConfirm
           promptText={loginPrompt.message}
           cancelText="Return"
-          confirmText={loginPrompt.kind === 'send-code' ? 'Send Code' : loginPrompt.kind === 'confirm-contact' ? 'Continue' : loginPrompt.kind === 'existing-account' ? 'Create an Additional Account' : '*none*'}
+          confirmText={loginPrompt.kind === 'send-code' ? 'Send Code' : loginPrompt.kind === 'existing-account' ? 'Create an Additional Account' : '*none*'}
           additionalText={loginPrompt.kind === 'existing-account' ? 'Sign In' : undefined}
-          disabled={loading || identifierBusy}
+          disabled={loginBusy}
           onCancel={returnToSignIn}
-          onConfirm={loginPrompt.kind === 'send-code' ? sendLoginTfaCode : loginPrompt.kind === 'confirm-contact' ? handleConfirmNewContact : handleCreateAccount}
+          onConfirm={loginPrompt.kind === 'send-code' ? sendLoginTfaCode : handleCreateAccount}
           onAdditional={() => { setLoginPrompt(null); setStep('select-account'); }}
-        >
-          {loginPrompt.kind === 'confirm-contact' && (
-            <Box px={3} pb={2}>
-              <TextField
-                label={`Re-enter your ${pendingMatchInputType === 'email' ? 'e-Mail address' : 'phone number'}`}
-                value={contactConfirmation}
-                onChange={event => { setContactConfirmation(event.target.value); setContactConfirmationError(''); }}
-                onKeyDown={event => {
-                  if (event.key === 'Enter') { event.preventDefault(); handleConfirmNewContact(); }
-                }}
-                error={!!contactConfirmationError}
-                helperText={contactConfirmationError}
-                variant="outlined"
-                fullWidth
-                autoFocus
-              />
-            </Box>
-          )}
-        </AVAConfirm>
+        />
       )}
       {quickAddOptions && (
         <QuickAdd
@@ -1628,7 +1630,7 @@ const LoginModuleV2 = ({
             )}
           </Box>
 
-          {step === 'user' && (
+          {(step === 'start' || step === 'user') && (
             <Box display='flex' justifyContent='center' width='100%'>
               <Box
                 display='flex'
@@ -1644,11 +1646,15 @@ const LoginModuleV2 = ({
                 <Typography style={{ marginLeft: 8, marginBottom: 8, fontSize: '2em', fontWeight: 'bold' }} >
                   {clientName}
                 </Typography>
-                <TextField
-                  label='User ID, e-Mail Address, or Phone Number'
+                {step === 'user' && <TextField
+                  label={loginIntent === 'create-account' ? 'e-Mail Address or Phone Number' : 'User ID, e-Mail Address, or Phone Number'}
                   value={userId}
                   onChange={(event) => {
                     setUserId(event.target.value);
+                    setContactConfirmationError('');
+                    setAccountCreationPending(false);
+                    setPendingAccountMatches(null);
+                    setPendingMatchClientId(null);
                   }}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' && userId && !loading) {
@@ -1659,9 +1665,51 @@ const LoginModuleV2 = ({
                   fullWidth
                   variant='outlined'
                   margin='normal'
-                  disabled={loading || identifierBusy}
+                  disabled={loginBusy}
                   autoFocus
-                />
+                />}
+                {step === 'user' && loginIntent === 'create-account' && (
+                  <React.Fragment>
+                    <TextField
+                      label='Confirm e-Mail Address or Phone Number'
+                      value={contactConfirmation}
+                      onChange={event => {
+                        setContactConfirmation(event.target.value);
+                        setContactConfirmationError('');
+                      }}
+                      onKeyDown={event => {
+                        if (event.key === 'Enter') { event.preventDefault(); handleSubmitUser(); }
+                      }}
+                      error={!!contactConfirmationError}
+                      helperText={contactConfirmationError}
+                      variant='outlined'
+                      margin='normal'
+                      fullWidth
+                      disabled={loginBusy}
+                    />
+                    <TextField
+                      label='Authorization code'
+                      value={preauthInput}
+                      onChange={event => {
+                        setPreauthInput(event.target.value);
+                        setPreauthWarning('');
+                        setAlertMessage('');
+                      }}
+                      onKeyDown={event => {
+                        if (event.key === 'Enter') { event.preventDefault(); handleSubmitUser(); }
+                      }}
+                      helperText={preauthRequired
+                        ? `An authorization code is required. Please check with ${clientName} if you don't have one.`
+                        : 'Optional. Leave blank to use the default authorization code.'}
+                      inputProps={{ 'aria-required': preauthRequired }}
+                      variant='outlined'
+                      margin='normal'
+                      fullWidth
+                      disabled={loginBusy}
+                    />
+                  </React.Fragment>
+                )}
+                {preauthWarning && <Box mt={1}><Alert severity='warning'>{preauthWarning}</Alert></Box>}
                 {alertMessage && (
                   <Box mt={1}>
                     <Alert severity={accountCreated ? 'success' : 'error'}>
@@ -1675,23 +1723,50 @@ const LoginModuleV2 = ({
                   </Typography>
                 )}
                 <Box mt={2} display='flex' justifyContent='flex-end'>
-                  <Button
+                  {step === 'user' && <Button
                     className={AVAClass.AVAButton}
                     variant='outlined'
-                    onClick={() => handleSubmitUser('sign-in')}
-                    disabled={loading || identifierBusy || !userId.trim()}
+                    onClick={restartFromBeginning}
+                    disabled={loginBusy}
+                    style={{ marginRight: 8 }}
                   >
-                    Sign In
-                  </Button>
-                  <Button
-                    className={AVAClass.AVAButton}
-                    variant='outlined'
-                    onClick={() => handleSubmitUser('create-account')}
-                    disabled={loading || identifierBusy || !userId.trim()}
-                    style={{ marginLeft: 8 }}
-                  >
-                    Create Account
-                  </Button>
+                    Back
+                  </Button>}
+                  {(step === 'start' || loginIntent === 'sign-in') && (
+                    <Button
+                      className={AVAClass.AVAButton}
+                      variant='outlined'
+                      onClick={() => {
+                        if (step === 'start') {
+                          setLoginIntent('sign-in');
+                          setStep('user');
+                        } else {
+                          handleSubmitUser();
+                        }
+                      }}
+                      disabled={loginBusy || (step === 'user' && !userId.trim())}
+                    >
+                      Sign In
+                    </Button>
+                  )}
+                  {(step === 'start' || loginIntent === 'create-account') && (
+                    <Button
+                      className={AVAClass.AVAButton}
+                      variant='outlined'
+                      onClick={() => {
+                        if (step === 'start') {
+                          setLoginIntent('create-account');
+                          setStep('user');
+                        } else {
+                          handleSubmitUser();
+                        }
+                      }}
+                      disabled={loginBusy || (step === 'user' && !userId.trim())}
+                      style={{ marginLeft: 8 }}
+                    >
+                      Create Account
+                    </Button>
+                  )}
                 </Box>
               </Box>
             </Box>

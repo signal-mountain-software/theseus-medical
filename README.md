@@ -311,7 +311,7 @@ a failure can leave partially applied removals.
 
 ## Login Account-Creation Authorization
 
-The identifier prompt always offers **Sign In** and **Create Account**.
+The opening screen offers **Sign In** and **Create Account**.
 A recognized User ID follows normal sign-in, or tells a create-account user
 to sign in instead. Email and phone entries are checked against PeopleAccounts.
 Email/phone sign-in shows the same conditional-send confirmation and code-entry
@@ -327,11 +327,24 @@ creation. The code is sent through the normal
 `sendMessages`/Mailman path using a matching People record and delivery method.
 An account is chosen only if its delivery contact matches the entered contact.
 
+Manual login begins with only **Sign In** and **Create Account** buttons.
+After selecting a path, users enter a User ID, email address, or phone number
+for sign-in. The Create Account screen collects an email address or phone
+number, a second **Confirm e-Mail Address or Phone Number** field, and an
+authorization code together. Confirmation must match before account lookup or
+security-code delivery, with email case/whitespace and phone formatting normalized.
+**Back** returns to path selection; submitting the identifier (including with
+Enter) continues the selected path through the existing flow.
+
+Before a font preference is loaded, AVATextStyle uses a 1rem base.
+Loading a SessionsV2 record applies `customizations.font_size` (minimum 1rem,
+or 1rem if absent). This can happen before password/code verification.
+Dialog-specific size multipliers still apply.
+
 After verification, sign-in users choose their matching account. Create-account
 users with matching accounts can return, sign in, or create an additional
-account. Unknown contacts instead require re-entry of the email or phone before
-new-account authorization, with email case/whitespace and phone formatting
-normalized for comparison. Re-entry checks typing, not contact ownership.
+account. Unknown contacts proceed directly to new-account authorization after
+the inline confirmation. Confirmation checks typing, not contact ownership.
 The Create Account screens still differ for known/unknown contacts and disclose
 contact existence; this trade-off is accepted for that workflow.
 
@@ -343,15 +356,19 @@ URL/cookie automatic login is blocked until verification. The flag is cleared
 only after successful TFA and a successful session update. Other existing
 URL/cookie sign-in behavior is unchanged.
 
-LoginModuleV2 always opens the authorization-code step for new accounts.
+Create Account collects the authorization code on the initial contact form,
+but validates it only when proceeding with account creation, after the existing
+contact/account checks. It does not open a separate authorization-code step.
 When `client_style.preAuth.require_pre_auth` is truthy, a code must be entered
 manually, and the instructions name the client to contact for help.
-When that setting is missing or falsy, the user can enter a code or tap **Skip**
-beside **Continue**. Skip validates `client_style.preAuth.default_code` within
-the current client's PreAuthorization records and passes the matched code to
-QuickAdd through the existing `login_preauth` flow. It does not create an
-account without a valid code. Missing or unrecognized defaults show a warning
-and leave the user at the prompt to enter a valid code.
+When that setting is missing or falsy, the code field is optional; leaving it
+blank uses `client_style.preAuth.default_code`. Entered or default codes are
+validated against PreAuthorization and passed to QuickAdd through the existing
+`login_preauth` flow. It does not create an account without a valid code.
+Missing or unrecognized defaults show a warning on the same form. Correcting a
+code retains completed contact checks; changing the contact requires new checks.
+Creating an account from the sign-in account-selection screen retains the
+separate authorization-code step, including **Skip** for optional codes.
 
 `PreAuthorization.preauth_data.account_type` accepts a string or an array of
 strings. One type is applied directly; multiple types use QuickAdd's existing

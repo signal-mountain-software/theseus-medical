@@ -190,8 +190,15 @@ function knownAccounts(count = 1, sessionFields = {}) {
     : originalQuery(request));
 }
 
-function enterIdentifier(value) {
-  fireEvent.change(input('User ID, e-Mail Address, or Phone Number'), { target: { value } });
+function enterIdentifier(value, intent = 'Sign In') {
+  const label = intent === 'Create Account' ? 'e-Mail Address or Phone Number' : 'User ID, e-Mail Address, or Phone Number';
+  if (!screen.queryByText(label, { selector: 'label' })) {
+    fireEvent.click(screen.getByText(intent));
+  }
+  fireEvent.change(input(label), { target: { value } });
+  if (intent === 'Create Account') {
+    fireEvent.change(input('Confirm e-Mail Address or Phone Number'), { target: { value } });
+  }
 }
 
 async function verifyContact() {
@@ -202,20 +209,64 @@ async function verifyContact() {
   await act(async () => { fireEvent.click(screen.getByText('Continue')); });
 }
 
-it('always offers both actions and rejects creating an account from a known user ID', async () => {
+it('starts with only enabled path buttons and allows switching paths before identifier lookup', async () => {
   knownAccounts();
   render(<LoginModuleV2 />);
-  expect(screen.getByText('Sign In')).toBeInTheDocument();
-  expect(screen.getByText('Create Account')).toBeInTheDocument();
-  enterIdentifier('person-0');
+  expect(screen.getByRole('button', { name: 'Sign In' })).not.toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Create Account' })).not.toBeDisabled();
+  expect(screen.queryByRole('textbox')).toBeNull();
   fireEvent.click(screen.getByText('Create Account'));
-  await screen.findByText('You already have an account. Please use the sign in option.');
-  expect(screen.getByRole('dialog').querySelectorAll('button')).toHaveLength(1);
-  expect(sendMessages).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByText('Return'));
+  expect(input('e-Mail Address or Phone Number')).toHaveFocus();
+  expect(screen.queryByText('Sign In')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Create Account' })).toBeDisabled();
+  expect(dbClient.get).not.toHaveBeenCalled();
+  expect(dbClient.query).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Back'));
+  expect(screen.queryByRole('textbox')).toBeNull();
+  enterIdentifier('person-0');
   fireEvent.click(screen.getByText('Sign In'));
   await screen.findByText('Password', { selector: 'label' });
   expect(sendMessages).not.toHaveBeenCalled();
+});
+
+it.each(['person-0', 'not-an-email@', '1234567'])('rejects invalid create-account contact %s without looking up an account', value => {
+  knownAccounts();
+  render(<LoginModuleV2 />);
+  enterIdentifier(value, 'Create Account');
+  fireEvent.click(screen.getByText('Create Account'));
+  expect(screen.getByText('Please enter a valid e-Mail address or phone number.')).toBeInTheDocument();
+  expect(dbClient.get).not.toHaveBeenCalled();
+  expect(dbClient.query).not.toHaveBeenCalled();
+});
+
+it.each(['client', 'client_id', 'create'])('starts with path selection for a %s URL', async parameter => {
+  window.history.replaceState({}, '', `/?${parameter}=client`);
+  await act(async () => { render(<LoginModuleV2 />); });
+  expect(screen.queryByRole('textbox')).toBeNull();
+  enterIdentifier('new@example.com', 'Create Account');
+  expect(input('e-Mail Address or Phone Number').value).toBe('new@example.com');
+  expect(dbClient.query).not.toHaveBeenCalled();
+});
+
+it.each(['Sign In', 'Create Account'])('keeps the selected %s path when submitting the identifier with Enter', async intent => {
+  mockStyle = { preAuth: { default_code: 'Default-Code' } };
+  const originalQuery = dbClient.query.getMockImplementation();
+  dbClient.query.mockImplementation(request => request.TableName === 'PeopleAccounts'
+    ? { promise: async () => ({ Items: [] }) } : originalQuery(request));
+  render(<LoginModuleV2 />);
+  enterIdentifier('new@example.com', intent);
+  const label = intent === 'Create Account' ? 'e-Mail Address or Phone Number' : 'User ID, e-Mail Address, or Phone Number';
+  fireEvent.keyDown(input(label), { key: 'Enter' });
+  if (intent === 'Create Account') {
+    expect(JSON.parse((await screen.findByTestId('quick-add')).textContent)).toMatchObject({
+      preauth_code: 'Default-Code', require_contact_verification: true
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  } else {
+    await screen.findByText(genericPrompt);
+    expect(screen.queryByText('Confirm e-Mail Address or Phone Number')).toBeNull();
+    expect(screen.queryByText('Authorization code', { selector: 'label' })).toBeNull();
+  }
 });
 
 it.each(['new@example.com', '(423) 555-0123'])('shows generic sign-in and code entry for unknown contact %s without sending or accepting a code', async value => {
@@ -240,30 +291,144 @@ it.each(['new@example.com', '(423) 555-0123'])('shows generic sign-in and code e
 });
 
 it.each([
-  ['new@example.com', ' NEW@EXAMPLE.COM ', 'e-Mail address'],
-  ['(423) 555-0123', '+1 423-555-0123', 'phone number']
-])('requires matching re-entry of unknown contact %s without sending TFA', async (value, confirmation, label) => {
+  ['new@example.com', ' NEW@EXAMPLE.COM '],
+  ['(423) 555-0123', '+1 423-555-0123']
+])('collects matching confirmation and the required code inline for unknown contact %s', async (value, confirmation) => {
   mockStyle = { no_tfa: true, preAuth: { require_pre_auth: true } };
   const originalQuery = dbClient.query.getMockImplementation();
   dbClient.query.mockImplementation(request => request.TableName === 'PeopleAccounts'
     ? { promise: async () => ({ Items: [] }) } : originalQuery(request));
   render(<LoginModuleV2 />);
-  enterIdentifier(value);
-  fireEvent.click(screen.getByText('Create Account'));
-  await screen.findByText(`Please re-enter your ${label} to confirm it before creating your account.`);
-  expect(screen.queryByText('Send Code')).toBeNull();
-  fireEvent.change(input(`Re-enter your ${label}`), { target: { value: 'wrong' } });
-  fireEvent.click(screen.getByText('Continue'));
-  expect(screen.getByText(/do not match/)).toBeInTheDocument();
-  expect(screen.queryByText('Authorization code', { selector: 'label' })).toBeNull();
-  fireEvent.change(input(`Re-enter your ${label}`), { target: { value: confirmation } });
-  fireEvent.click(screen.getByText('Continue'));
+  enterIdentifier(value, 'Create Account');
   fireEvent.change(codeInput(), { target: { value: 'Manual-Code' } });
-  fireEvent.click(screen.getByText('Continue'));
+  fireEvent.change(input('Confirm e-Mail Address or Phone Number'), { target: { value: 'wrong' } });
+  fireEvent.click(screen.getByText('Create Account'));
+  expect(screen.getByText(/do not match/)).toBeInTheDocument();
+  expect(dbClient.query).not.toHaveBeenCalled();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  fireEvent.change(input('Confirm e-Mail Address or Phone Number'), { target: { value: confirmation } });
+  fireEvent.keyDown(input('Confirm e-Mail Address or Phone Number'), { key: 'Enter' });
   const options = JSON.parse((await screen.findByTestId('quick-add')).textContent);
-  expect(options).toMatchObject({ source: 'login_preauth', contact_value: value, require_contact_verification: true });
+  expect(options).toMatchObject({
+    source: 'login_preauth', contact_value: value, require_contact_verification: true, preauth_code: 'Manual-Code'
+  });
   expect(options.preauth_person_id).toBeUndefined();
   expect(sendMessages).not.toHaveBeenCalled();
+});
+
+it.each(['', 'different@example.com'])('requires matching confirmation before looking up a known create-account contact (%s)', confirmation => {
+  knownAccounts();
+  render(<LoginModuleV2 />);
+  enterIdentifier('known@example.com', 'Create Account');
+  fireEvent.change(input('Confirm e-Mail Address or Phone Number'), { target: { value: confirmation } });
+  fireEvent.click(screen.getByText('Create Account'));
+  expect(screen.getByText(/do not match/)).toBeInTheDocument();
+  expect(dbClient.get).not.toHaveBeenCalled();
+  expect(dbClient.query).not.toHaveBeenCalled();
+  expect(sendMessages).not.toHaveBeenCalled();
+});
+
+it('requires a manually entered code on the combined form when pre-authorization is required', () => {
+  mockStyle = { preAuth: { require_pre_auth: true, default_code: 'Default-Code' } };
+  render(<LoginModuleV2 />);
+  enterIdentifier('new@example.com', 'Create Account');
+  fireEvent.keyDown(codeInput(), { key: 'Enter' });
+  expect(screen.getByText('Please enter an authorization code to continue.')).toBeInTheDocument();
+  expect(dbClient.query).not.toHaveBeenCalled();
+  expect(dbClient.get).not.toHaveBeenCalled();
+});
+
+it.each(['', ' Manual-Code '])('uses the default only for blank optional authorization codes (%s)', async code => {
+  mockStyle = { preAuth: { default_code: 'Default-Code' } };
+  const originalQuery = dbClient.query.getMockImplementation();
+  dbClient.query.mockImplementation(request => request.TableName === 'PeopleAccounts'
+    ? { promise: async () => ({ Items: [] }) } : originalQuery(request));
+  render(<LoginModuleV2 />);
+  enterIdentifier('new@example.com', 'Create Account');
+  fireEvent.change(codeInput(), { target: { value: code } });
+  fireEvent.click(screen.getByText('Create Account'));
+  const options = JSON.parse((await screen.findByTestId('quick-add')).textContent);
+  expect(options.preauth_code).toBe(code ? 'Manual-Code' : 'Default-Code');
+  expect(options.require_contact_verification).toBe(true);
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it.each(['', 'missing', 'invalid-code'])('keeps authorization errors on the combined form and allows correction (%s)', async code => {
+  mockStyle = { preAuth: { default_code: code === 'missing' ? 'missing' : '' } };
+  const originalQuery = dbClient.query.getMockImplementation();
+  dbClient.query.mockImplementation(request => request.TableName === 'PeopleAccounts'
+    ? { promise: async () => ({ Items: [] }) } : originalQuery(request));
+  render(<LoginModuleV2 />);
+  enterIdentifier('new@example.com', 'Create Account');
+  if (code === 'invalid-code') { fireEvent.change(codeInput(), { target: { value: code } }); }
+  fireEvent.click(screen.getByText('Create Account'));
+  await screen.findByText(code === 'invalid-code'
+    ? 'That authorization code was not recognized. Please check it and try again.'
+    : code === 'missing'
+      ? 'The default authorization code for Theseus Clinic is not valid. Please enter a valid authorization code to continue.'
+      : 'No default authorization code is configured for Theseus Clinic. Please enter a valid authorization code to continue.');
+  expect(input('e-Mail Address or Phone Number').value).toBe('new@example.com');
+  expect(input('Confirm e-Mail Address or Phone Number').value).toBe('new@example.com');
+  expect(screen.queryByTestId('quick-add')).toBeNull();
+  fireEvent.change(codeInput(), { target: { value: 'Manual-Code' } });
+  fireEvent.keyDown(codeInput(), { key: 'Enter' });
+  await screen.findByTestId('quick-add');
+  expect(dbClient.query.mock.calls.filter(([request]) => request.TableName === 'PeopleAccounts')).toHaveLength(1);
+});
+
+it('retains contact verification while correcting the code for an additional account', async () => {
+  knownAccounts();
+  render(<LoginModuleV2 />);
+  enterIdentifier('known@example.com', 'Create Account');
+  fireEvent.change(codeInput(), { target: { value: 'invalid-code' } });
+  fireEvent.click(screen.getByText('Create Account'));
+  await verifyContact();
+  expect(dbClient.query.mock.calls.some(([request]) => request.TableName === 'PreAuthorization')).toBe(false);
+  fireEvent.click(screen.getByText('Create an Additional Account'));
+  await screen.findByText('That authorization code was not recognized. Please check it and try again.');
+  fireEvent.change(codeInput(), { target: { value: 'Manual-Code' } });
+  fireEvent.click(screen.getByText('Create Account'));
+  const options = JSON.parse((await screen.findByTestId('quick-add')).textContent);
+  expect(options.require_contact_verification).toBeUndefined();
+  expect(sendMessages).toHaveBeenCalledTimes(1);
+  expect(dbClient.query.mock.calls.filter(([request]) => request.TableName === 'PeopleAccounts')).toHaveLength(1);
+});
+
+it('rechecks contact matching if the contact changes after an authorization error', async () => {
+  knownAccounts();
+  const originalQuery = dbClient.query.getMockImplementation();
+  dbClient.query.mockImplementation(request => request.TableName === 'PeopleAccounts'
+    && request.ExpressionAttributeValues[':i'] === 'new@example.com'
+    ? { promise: async () => ({ Items: [] }) } : originalQuery(request));
+  render(<LoginModuleV2 />);
+  enterIdentifier('known@example.com', 'Create Account');
+  fireEvent.click(screen.getByText('Create Account'));
+  await verifyContact();
+  fireEvent.click(screen.getByText('Create an Additional Account'));
+  await screen.findByText(/No default authorization code is configured/);
+  enterIdentifier('new@example.com', 'Create Account');
+  fireEvent.change(codeInput(), { target: { value: 'Manual-Code' } });
+  fireEvent.click(screen.getByText('Create Account'));
+  const options = JSON.parse((await screen.findByTestId('quick-add')).textContent);
+  expect(options).toMatchObject({ contact_value: 'new@example.com', require_contact_verification: true });
+  expect(sendMessages).toHaveBeenCalledTimes(1);
+  expect(dbClient.query.mock.calls.filter(([request]) => request.TableName === 'PeopleAccounts')).toHaveLength(2);
+});
+
+it('disables the combined form while its authorization lookup is pending', async () => {
+  let resolveQuery;
+  dbClient.query.mockImplementation(request => ({ promise: () => request.TableName === 'PeopleAccounts'
+    ? Promise.resolve({ Items: [] }) : new Promise(resolve => { resolveQuery = resolve; }) }));
+  render(<LoginModuleV2 />);
+  enterIdentifier('new@example.com', 'Create Account');
+  fireEvent.change(codeInput(), { target: { value: 'Manual-Code' } });
+  fireEvent.click(screen.getByText('Create Account'));
+  await wait(() => expect(resolveQuery).toBeDefined());
+  screen.getAllByRole('textbox').forEach(field => expect(field).toBeDisabled());
+  expect(screen.getByRole('button', { name: 'Create Account' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Back' })).toBeDisabled();
+  await act(async () => { resolveQuery({ Items: [] }); });
+  expect(screen.getByRole('button', { name: 'Create Account' })).not.toBeDisabled();
 });
 
 it.each([
@@ -293,8 +458,10 @@ it.each([
 
 it.each(['Return', 'Sign In', 'Create an Additional Account'])('offers %s after verifying create-account contact with existing accounts', async action => {
   knownAccounts(2);
+  mockStyle = { preAuth: { require_pre_auth: true } };
   render(<LoginModuleV2 />);
-  enterIdentifier('known@example.com');
+  enterIdentifier('known@example.com', 'Create Account');
+  fireEvent.change(codeInput(), { target: { value: 'Manual-Code' } });
   fireEvent.click(screen.getByText('Create Account'));
   await verifyContact();
   await screen.findByText('You already have an account. Do you want to log in or create another account with the same e-Mail address?');
@@ -305,7 +472,10 @@ it.each(['Return', 'Sign In', 'Create an Additional Account'])('offers %s after 
   } else if (action === 'Sign In') {
     expect(screen.getByText('Which account is yours?')).toBeInTheDocument();
   } else {
-    expect(screen.getByText('Authorization code', { selector: 'label' })).toBeInTheDocument();
+    expect(JSON.parse((await screen.findByTestId('quick-add')).textContent)).toMatchObject({
+      preauth_code: 'Manual-Code', contact_value: 'known@example.com'
+    });
+    expect(JSON.parse(screen.getByTestId('quick-add').textContent).require_contact_verification).toBeUndefined();
   }
   expect(sendMessages).toHaveBeenCalledTimes(1);
 });
@@ -332,7 +502,7 @@ it('preserves the delivery failure message for Create Account with a known conta
   knownAccounts();
   sendMessages.mockResolvedValueOnce([{ sent: false }]);
   render(<LoginModuleV2 />);
-  enterIdentifier('known@example.com');
+  enterIdentifier('known@example.com', 'Create Account');
   fireEvent.click(screen.getByText('Create Account'));
   fireEvent.click(await screen.findByText('Send Code'));
   await screen.findByText('We could not send a security code at this time. Please try again.');
@@ -386,15 +556,12 @@ it('confirms an unknown contact at the global sign-in screen before a code estab
     { client_id: 'client', preauth_key: 'Manual-Code', preauth_data: { account_type: 'visitor' } }
   ] }) }));
   render(<LoginModuleV2 />);
-  enterIdentifier('new@example.com');
-  fireEvent.click(screen.getByText('Create Account'));
-  await screen.findByText('Re-enter your e-Mail address', { selector: 'label' });
-  fireEvent.change(input('Re-enter your e-Mail address'), { target: { value: 'new@example.com' } });
-  fireEvent.click(screen.getByText('Continue'));
-  expect(sendMessages).not.toHaveBeenCalled();
+  enterIdentifier('new@example.com', 'Create Account');
   fireEvent.change(codeInput(), { target: { value: 'Manual-Code' } });
-  fireEvent.click(screen.getByText('Continue'));
+  fireEvent.click(screen.getByText('Create Account'));
   expect(JSON.parse((await screen.findByTestId('quick-add')).textContent)).toMatchObject({ client_id: 'client', contact_value: 'new@example.com' });
+  expect(sendMessages).not.toHaveBeenCalled();
+  expect(dbClient.scan).toHaveBeenCalledWith(expect.objectContaining({ TableName: 'PreAuthorization' }));
 });
 
 it('returns to sign-in after creation instead of logging in via a user URL', async () => {
@@ -439,6 +606,8 @@ it.each(['url', 'cookie'])('does not automatically log in an unverified new acco
   else { mockCookieValues = { AVAuser: { user_id: 'person-0' } }; }
   render(<LoginModuleV2 />);
   await screen.findByText('Please sign in to verify the contact information for your new account.');
+  expect(screen.queryByRole('textbox')).toBeNull();
+  fireEvent.click(screen.getByText('Sign In'));
   expect(input('User ID, e-Mail Address, or Phone Number').value).toBe('person-0');
   expect(Auth.signIn).not.toHaveBeenCalled();
 });
