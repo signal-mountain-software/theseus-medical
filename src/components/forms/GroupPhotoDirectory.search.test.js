@@ -158,12 +158,17 @@ it('prints the intersection of selected groups and text search, and disables pri
 });
 
 it('prints every matching person, including people beyond the first rendered batch', () => {
-  const members = Array.from({ length: 35 }, (_, i) => ({
-    person_id: `p${i}`,
-    name: { first: 'Person', last: `L${String(i).padStart(2, '0')}` },
-  }));
-  renderDirectory(members);
-  expect(screen.getByText('more...')).toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button', { name: 'Print' }));
-  expect(JSON.parse(lambda.invoke.mock.calls[0][0].Payload).body.person_id).toEqual(members.map(person => person.person_id));
+  const height = jest.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(5000);
+  try {
+    const members = Array.from({ length: 35 }, (_, i) => ({
+      person_id: `p${i}`,
+      name: { first: 'Person', last: `L${String(i).padStart(2, '0')}` },
+    }));
+    renderDirectory(members);
+    expect(screen.getByText('more...')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Print' }));
+    expect(JSON.parse(lambda.invoke.mock.calls[0][0].Payload).body.person_id).toEqual(members.map(person => person.person_id));
+  } finally {
+    height.mockRestore();
+  }
 });

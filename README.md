@@ -388,6 +388,44 @@ FormFillB uses the request's client and person IDs for its local session view.
 
 No direct-contact Mailman route or temporary People record for code delivery is needed.
 
+## Photo directory card fields
+
+Set `state.session.directory_format.field_list` to an ordered array of
+`{ value, label }` objects, where `value` is a DataDictionaryV3 `field_key`.
+For example:
+
+```json
+[
+  { "value": "cell_phone", "label": "Cell" },
+  { "value": "email", "label": "Email" }
+]
+```
+
+The photo, name and available `role_or_title` always appear. The configured
+fields replace the other default card lines; an empty array shows no additional
+lines. Without `field_list`, the existing card layout is used. Values are
+resolved using the client's dictionary, and empty values are omitted. Cell and
+home phone and email have icons and links; work phone has a link but no icon.
+The `cell_phone`, `home_phone`, `work_phone`, and `email` keys are hidden when
+contact information is suppressed. Other configured keys remain visible, so
+avoid using other keys for contact data in a no-contact directory. This setting
+affects on-screen cards, not the separately generated print directory.
+
+The frontend Data Dictionary resolver supports these computed field types:
+
+- `primary_caregiver`: the family record's `primary_contact.name`, or the
+  corresponding person's name if only `primary_contact.id` is present.
+- `family_members`: an ordered array of names from `other_members`, excluding
+  the person being resolved. An ID is looked up when a member has no name.
+
+Add client-specific DataDictionaryV3 records with the desired `field_key` and
+one of these `type` values before adding them to `field_list`. These types do
+not require a source or path. The resolver uses the person's `family_id`, or
+the first `family_groups` entry when `family_id` is absent, and looks up the
+family using `client-family-index`. If no family exists, the caregiver is
+empty and family members is an empty array. These types are not yet available
+in the independently deployed Lambda resolver copies.
+
 ## Available Scripts
 
 In the project directory, you can run:

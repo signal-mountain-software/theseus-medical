@@ -1005,6 +1005,7 @@ export async function resolveData(client_id, person_id, field_ids = [], options 
 
   const resolvedValues = [];
   const dictionaryCache = options.dictionaryCache || {};
+  const resolutionOptions = { ...options, familyRecordCache: new Map() };
 
   for (const field_id of field_ids) {
     if (!field_id) {
@@ -1062,7 +1063,7 @@ export async function resolveData(client_id, person_id, field_ids = [], options 
       person_id,
       field_id,
       dictionaryRec,
-      options
+      options: resolutionOptions
     });
 
     const effectiveDictionaryRec = resolution.dictionaryRec || dictionaryRec;
@@ -1073,7 +1074,7 @@ export async function resolveData(client_id, person_id, field_ids = [], options 
       dictionaryRec: effectiveDictionaryRec,
       client_id,
       person_id,
-      options
+      options: resolutionOptions
     });
 
     // Apply optional prepend/append from the winning source candidate
@@ -1107,6 +1108,27 @@ export async function resolveData(client_id, person_id, field_ids = [], options 
 }
 
 async function resolveDataByDictionary({ client_id, person_id, field_id, dictionaryRec, options = {} }) {
+  const type = (dictionaryRec.type || '').toString().toLowerCase();
+  if (type === 'primary_caregiver' || type === 'family_members') {
+    const familyRecord = await getDictionaryFamilyRecord(client_id, person_id, options);
+    const pathUsed = type === 'primary_caregiver' ? 'primary_contact' : 'other_members';
+    let rawValue;
+    if (type === 'primary_caregiver') {
+      rawValue = await resolveDictionaryFamilyName(familyRecord?.primary_contact);
+    } else {
+      const members = Array.isArray(familyRecord?.other_members)
+        ? familyRecord.other_members.filter(member => member?.id !== person_id)
+        : [];
+      rawValue = (await Promise.all(members.map(resolveDictionaryFamilyName))).filter(Boolean);
+    }
+    return {
+      rawValue,
+      pathUsed,
+      status: familyRecord ? 'resolved_from_family' : 'unresolved',
+      dictionaryRec
+    };
+  }
+
   const resolutionCandidates = buildResolutionCandidates(dictionaryRec);
 
   for (const candidateRec of resolutionCandidates) {
@@ -1209,6 +1231,63 @@ async function resolveDataByDictionary({ client_id, person_id, field_id, diction
     status: 'unresolved',
     dictionaryRec
   };
+}
+
+async function getDictionaryFamilyRecord(client_id, person_id, options) {
+  const cacheKey = `${client_id}::${person_id}`;
+  if (!options.familyRecordCache.has(cacheKey)) {
+    options.familyRecordCache.set(cacheKey, loadDictionaryFamilyRecord(client_id, person_id, options));
+  }
+  return options.familyRecordCache.get(cacheKey);
+}
+
+async function loadDictionaryFamilyRecord(client_id, person_id, options) {
+  const person = options.recordOverrides && Object.prototype.hasOwnProperty.call(options.recordOverrides, 'People')
+    ? options.recordOverrides.People
+    : (await dbClient.get({ TableName: 'People', Key: { person_id } }).promise()).Item;
+  const familyId = (typeof person?.family_id === 'string' && person.family_id.trim())
+    || (Array.isArray(person?.family_groups) && typeof person.family_groups[0] === 'string' && person.family_groups[0].trim());
+  if (!familyId) { return null; }
+
+  let lastKey;
+  let fallbackHeader = null;
+  do {
+    const query = {
+      TableName: 'FamilyGroups',
+      IndexName: 'client-family-index',
+      KeyConditionExpression: 'family_id = :f and client_id = :c',
+      ExpressionAttributeValues: { ':f': familyId, ':c': person?.client_id || client_id }
+    };
+    if (lastKey) { query.ExclusiveStartKey = lastKey; }
+    const page = await dbClient.query(query).promise();
+    const records = page.Items || [];
+    const header = records.find(record => record.composite_key === familyId);
+    if (header) { return header; }
+    fallbackHeader = fallbackHeader || records.find(record =>
+      record.record_type === 'header' || record.primary_contact || Array.isArray(record.other_members)
+    );
+    lastKey = page.LastEvaluatedKey;
+  } while (lastKey);
+  return fallbackHeader;
+}
+
+async function resolveDictionaryFamilyName(member) {
+  if (!member || typeof member !== 'object') { return null; }
+  if (typeof member.name === 'string' && member.name.trim()) { return member.name.trim(); }
+  if (member.name && typeof member.name === 'object') {
+    const name = await normalizeNameInput(member.name);
+    if (name?.full) { return name.full; }
+  }
+  if (!member.id) { return null; }
+  const response = await dbClient.get({ TableName: 'People', Key: { person_id: member.id } }).promise();
+  const person = response.Item;
+  const name = typeof person?.name === 'object' && person.name
+    ? (await normalizeNameInput(person.name))?.full
+    : person?.name;
+  const displayName = name || person?.display_name || person?.displayName;
+  if (typeof displayName === 'string' && displayName.trim()) { return displayName.trim(); }
+  cl({ 'resolveData family member name not found': { person_id: member.id } });
+  return null;
 }
 
 function buildResolutionCandidates(dictionaryRec = {}) {
@@ -1951,6 +2030,13 @@ function isGoodResolvedValue(value) {
 
 async function formatResolvedValue({ rawValue, dictionaryRec, client_id, person_id, options = {} }) {
   const dataType = (dictionaryRec?.type || '').toString().toLowerCase();
+  if (dataType === 'primary_caregiver') {
+    return { formatted: rawValue, details: rawValue ? splitNameFromString(rawValue) : null };
+  }
+  if (dataType === 'family_members') {
+    const values = Array.isArray(rawValue) ? rawValue : [];
+    return { formatted: values, details: { values, count: values.length } };
+  }
   if (dataType === 'boolean' || dataType === 'bool') {
     const boolObj = normalizeBooleanInput(rawValue, dictionaryRec);
     return {

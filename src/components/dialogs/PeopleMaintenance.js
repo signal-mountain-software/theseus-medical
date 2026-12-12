@@ -451,12 +451,14 @@ export default ({ patient, person_id, personRec, initialValues, options = {}, on
         'phone',
         'address', 'address-city', 'address-state', 'address-zip', 'address-county',
         'name',
+        'primary_caregiver', 'family_members',
         'datetime', 'date_time', 'date-time',
         'time', 'time_only', 'time-only',
         'age',
         'select_event'
       ]);
       const isReadOnlyDictionaryType = (ddType) => READ_ONLY_DICTIONARY_TYPES.has((ddType || '').toString().toLowerCase());
+      const isComputedFamilyType = (ddType) => ['primary_caregiver', 'family_members'].includes((ddType || '').toString().toLowerCase());
 
       // saveAs for a no-form_field DD field: reuse the DD source that actually resolved the
       // value (falling back to the record's first declared source) so a field sourced straight
@@ -532,11 +534,13 @@ export default ({ patient, person_id, personRec, initialValues, options = {}, on
               }
               fieldRec = Object.assign({}, ffRec, {
                 options: Object.assign({}, ffRec.options, {
-                  viewOnly: viewOnly || !!ffRec.options?.viewOnly,
+                  viewOnly: viewOnly || !!ffRec.options?.viewOnly || isComputedFamilyType(ddRec.type),
                   non_admin: true,
                 })
               });
-              currentValue = ffRec.value?.saveAs
+              currentValue = isComputedFamilyType(ddRec.type)
+                ? resolvedValue
+                : ffRec.value?.saveAs
                 ? unresolve({ object: reactUpdObj.og, key: ffRec.value.saveAs.split('.') })
                 : resolvedValue;
             } else {

@@ -23,7 +23,8 @@ import useSession from '../../hooks/useSession';
 import useMediaQuery from '@material-ui/core/useMediaQuery';
 import { getImage, getPerson, formatPhone, searchDataIncludes } from '../../util/AVAPeople';
 import { AVAclasses } from '../../util/AVAStyles';
-import { isEmpty, sentenceCase, getObject, lambda, titleCase } from '../../util/AVAUtilities';
+import { isEmpty, sentenceCase, getObject, lambda, titleCase, resolveData } from '../../util/AVAUtilities';
+import { formatExportValue } from '../../util/AVAValueFormatting';
 import { determineClass, getRole } from '../../util/AVAGroups';
 import PeopleMaintenance from '../dialogs/PeopleMaintenance';
 import MakeMessage from './MakeMessage';
@@ -36,6 +37,8 @@ import List from '@material-ui/core/List';
 const INITIAL_RENDER_COUNT = 30;
 const RENDER_BATCH_COUNT = 30;
 const PERSON_LOAD_BATCH_SIZE = 20;
+const FIELD_RESOLVE_BATCH_SIZE = 8;
+const CONTACT_FIELD_KEYS = ['cell_phone', 'home_phone', 'work_phone', 'email'];
 
 // Mirrors the card renderer's name logic - records without a displayable name render no card.
 const hasDisplayName = (person) => {
@@ -358,6 +361,17 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
     const [recipient, setRecipient] = React.useState('');
     const [messageType, setMessageType] = React.useState('');
     const [requestingPrint, setRequestingPrint] = React.useState(false);
+    const [resolvedFields, setResolvedFields] = React.useState({});
+    const fieldCacheRef = React.useRef({ signature: null, people: {}, dictionary: {} });
+    const directoryFormat = state.session?.directory_format;
+    const hasFieldList = Object.prototype.hasOwnProperty.call(directoryFormat || {}, 'field_list');
+    const fieldList = directoryFormat?.field_list;
+    const validFieldList = Array.isArray(fieldList) && fieldList.every(field =>
+        field && typeof field.value === 'string' && field.value.trim()
+        && typeof field.label === 'string'
+    );
+    const directoryClient = pClient || state.session?.client_id;
+    const fieldSignature = JSON.stringify([directoryClient, fieldList]);
 
     const rawMembers = React.useMemo(() => {
         return normalizeList({ groupMemberList, pClient });
@@ -552,6 +566,76 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
     const visiblePeople = React.useMemo(() => {
         return displayablePeople.slice(0, renderCount);
     }, [displayablePeople, renderCount]);
+
+    React.useEffect(() => {
+        if (!hasFieldList) { return undefined; }
+        if (!validFieldList || !directoryClient) {
+            setSnackbar({
+                severity: 'error',
+                title: 'Directory configuration error',
+                message: !validFieldList
+                    ? 'Directory field_list must be an array of {value, label} objects.'
+                    : 'A client is required to resolve directory fields.'
+            });
+            return undefined;
+        }
+
+        let active = true;
+        if (fieldCacheRef.current.signature !== fieldSignature) {
+            fieldCacheRef.current = { signature: fieldSignature, people: {}, dictionary: {} };
+        }
+        const cache = fieldCacheRef.current;
+        const missing = visiblePeople.filter(person =>
+            !cache.people[person.person_id] || cache.people[person.person_id].person !== person
+        );
+        setResolvedFields({ ...cache.people });
+
+        const resolvePerson = async (person) => {
+            if (!person.person_id) {
+                throw new Error('A directory person is missing a person ID.');
+            }
+            const values = await resolveData(directoryClient, person.person_id, fieldList.map(field => field.value), {
+                dictionaryCache: cache.dictionary,
+                address_lookup: false,
+                resolve_address: false,
+                persist_resolved_address: false
+            });
+            return { person, values, signature: fieldSignature };
+        };
+
+        const loadFields = async () => {
+            try {
+                // Populate the shared dictionary cache before resolving the remaining people in parallel.
+                for (let index = 0; index < missing.length;) {
+                    const batchSize = index === 0 ? 1 : FIELD_RESOLVE_BATCH_SIZE;
+                    const batch = missing.slice(index, index + batchSize);
+                    const results = await Promise.all(batch.map(resolvePerson));
+                    if (!active) { return; }
+                    results.forEach((result, resultIndex) => {
+                        cache.people[batch[resultIndex].person_id] = result;
+                    });
+                    setResolvedFields({ ...cache.people });
+                    const missingField = results.reduce((found, result) =>
+                        found || result.values.find(value => value?.meta?.status === 'dictionary_not_found'), null);
+                    if (missingField) {
+                        setSnackbar({
+                            severity: 'error',
+                            title: 'Directory fields could not be loaded',
+                            message: `Data Dictionary field "${missingField.meta.field_id}" was not found.`
+                        });
+                    }
+                    index += batch.length;
+                }
+            }
+            catch (error) {
+                if (active) {
+                    setSnackbar({ severity: 'error', title: 'Directory fields could not be loaded', message: error.message });
+                }
+            }
+        };
+        if (fieldList.length && missing.length) { loadFields(); }
+        return () => { active = false; };
+    }, [hasFieldList, validFieldList, directoryClient, fieldList, fieldSignature, visiblePeople]);
 
     const hasMorePeople = renderCount < displayablePeople.length;
 
@@ -923,13 +1007,40 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                                         </Box>
                                         <Box className={classes.cardBody}>
                                             <Typography variant='subtitle1' className={classes.cardName}>
-                                                {`${person.name?.first || ''} ${personLast || ''}`}
+                                                {displayName}
                                             </Typography>
                                             {roleOrTitle && (
                                                 <Typography variant='caption' color='textSecondary' style={{ marginTop: '-4px', fontWeight: 700 }}>
                                                     {roleOrTitle}
                                                 </Typography>
                                             )}
+                                            {hasFieldList ? (
+                                                validFieldList && resolvedFields[person.person_id]?.signature === fieldSignature
+                                                && resolvedFields[person.person_id]?.person === person
+                                                && fieldList.map((field, index) => {
+                                                    if (suppressContact && CONTACT_FIELD_KEYS.includes(field.value)) { return null; }
+                                                    const resolved = resolvedFields[person.person_id].values[index];
+                                                    const value = formatExportValue(resolved?.formatted);
+                                                    if (value === '' || value === null || value === undefined) { return null; }
+                                                    const isPhone = ['cell_phone', 'home_phone', 'work_phone'].includes(field.value);
+                                                    const isEmail = field.value === 'email';
+                                                    const href = isPhone ? toTelHref(value) : isEmail ? toMailtoHref(value) : '';
+                                                    const label = field.label.trim();
+                                                    const content = <>
+                                                        {(field.value === 'cell_phone' || field.value === 'home_phone') &&
+                                                            <PhoneInTalkIcon className={classes.contactIcon} />}
+                                                        {isEmail && <SendIcon className={classes.contactIcon} />}
+                                                        {`${label ? `${label}${label.endsWith(':') ? '' : ':'} ` : ''}${value}`}
+                                                    </>;
+                                                    return (
+                                                        <Typography key={`${field.value}-${index}`} variant='body2' color='textSecondary' className={classes.cardSubtext}>
+                                                            {href
+                                                                ? <a href={href} className={classes.contactLink} onClick={stopCardClick}>{content}</a>
+                                                                : content}
+                                                        </Typography>
+                                                    );
+                                                })
+                                            ) : <>
                                             {mergePartnerLabel && (
                                                 <Typography variant='caption' color='textSecondary' className={classes.cardSubtext}>
                                                     {mergePartnerLabel}
@@ -977,6 +1088,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                                                     </a>
                                                 </Typography>
                                             }
+                                            </>}
                                         </Box>
                                     </Paper>
                                 </Grid>
