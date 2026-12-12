@@ -8,18 +8,23 @@ import Grid from '@material-ui/core/Grid';
 import TextField from '@material-ui/core/TextField';
 import Typography from '@material-ui/core/Typography';
 import InputAdornment from '@material-ui/core/InputAdornment';
+import Checkbox from '@material-ui/core/Checkbox';
+import FormControlLabel from '@material-ui/core/FormControlLabel';
 
 import SearchIcon from '@material-ui/icons/Search';
 import CloseIcon from '@material-ui/icons/ExitToApp';
 import PhoneInTalkIcon from '@material-ui/icons/PhoneInTalk';
 import SendIcon from '@material-ui/icons/Send';
 import PrintIcon from '@material-ui/icons/Print';
+import RadioButtonCheckedIcon from '@material-ui/icons/RadioButtonChecked';
+import RadioButtonUncheckedIcon from '@material-ui/icons/RadioButtonUnchecked';
 
 import useSession from '../../hooks/useSession';
 import useMediaQuery from '@material-ui/core/useMediaQuery';
 import { getImage, getPerson, formatPhone, searchDataIncludes } from '../../util/AVAPeople';
 import { AVAclasses } from '../../util/AVAStyles';
-import { isEmpty, sentenceCase, getObject, lambda, titleCase } from '../../util/AVAUtilities';
+import { isEmpty, sentenceCase, getObject, lambda, titleCase, resolveData } from '../../util/AVAUtilities';
+import { formatExportValue } from '../../util/AVAValueFormatting';
 import { determineClass, getRole } from '../../util/AVAGroups';
 import PeopleMaintenance from '../dialogs/PeopleMaintenance';
 import MakeMessage from './MakeMessage';
@@ -32,6 +37,8 @@ import List from '@material-ui/core/List';
 const INITIAL_RENDER_COUNT = 30;
 const RENDER_BATCH_COUNT = 30;
 const PERSON_LOAD_BATCH_SIZE = 20;
+const FIELD_RESOLVE_BATCH_SIZE = 8;
+const CONTACT_FIELD_KEYS = ['cell_phone', 'home_phone', 'work_phone', 'email'];
 
 // Mirrors the card renderer's name logic - records without a displayable name render no card.
 const hasDisplayName = (person) => {
@@ -78,6 +85,19 @@ const useStyles = makeStyles(theme => ({
     },
     topBar: {
         marginBottom: theme.spacing(2),
+    },
+    compactTopBar: {
+        marginBottom: theme.spacing(0.5),
+    },
+    groupFilterOption: {
+        marginLeft: 0,
+        marginRight: theme.spacing(1.5),
+    },
+    groupFilterControl: {
+        padding: theme.spacing(0.5),
+    },
+    groupFilterIcon: {
+        fontSize: '1rem',
     },
     searchField: {
         width: '100%',
@@ -180,6 +200,9 @@ const useStyles = makeStyles(theme => ({
         overflowY: 'auto',
         overflowX: 'hidden',
         paddingRight: theme.spacing(1),
+    },
+    compactGridScroller: {
+        marginTop: theme.spacing(1),
     },
     bottomActionBar: {
         flexShrink: 0,
@@ -310,6 +333,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
     const AVAClass = AVAclasses();
 
     const { groupMemberList, pClient, pGroupName, pStyle, pRole, pPatient, pPatientName } = options;
+    const hasGroupFilters = (options.groupFilters || []).length > 1;
     const directoryTitle = pGroupName || 'Photo Directory';
     const showContactInfo = !(
         options?.showContactInfo === false
@@ -325,6 +349,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
         || (pRole === 'responsible');
 
     const [searchValue, setSearchValue] = React.useState('');
+    const [selectedGroups, setSelectedGroups] = React.useState([]);
     const [personCache, setPersonCache] = React.useState({});
     const [memberOverrides, setMemberOverrides] = React.useState({});
     const [hiddenImagePeople, setHiddenImagePeople] = React.useState({});
@@ -336,21 +361,31 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
     const [recipient, setRecipient] = React.useState('');
     const [messageType, setMessageType] = React.useState('');
     const [requestingPrint, setRequestingPrint] = React.useState(false);
+    const [resolvedFields, setResolvedFields] = React.useState({});
+    const fieldCacheRef = React.useRef({ signature: null, people: {}, dictionary: {} });
+    const directoryFormat = state.session?.directory_format;
+    const hasFieldList = Object.prototype.hasOwnProperty.call(directoryFormat || {}, 'field_list');
+    const fieldList = directoryFormat?.field_list;
+    const validFieldList = Array.isArray(fieldList) && fieldList.every(field =>
+        field && typeof field.value === 'string' && field.value.trim()
+        && typeof field.label === 'string'
+    );
+    const directoryClient = pClient || state.session?.client_id;
+    const fieldSignature = JSON.stringify([directoryClient, fieldList]);
 
     const rawMembers = React.useMemo(() => {
         return normalizeList({ groupMemberList, pClient });
     }, [groupMemberList, pClient]);
 
-    const requestedPersonIDs = React.useMemo(() => {
-        return rawMembers
-            .map((member) => {
-                if (typeof member === 'string') {
-                    return member.trim();
-                }
-                return `${member?.person_id || ''}`.trim();
-            })
-            .filter(Boolean);
-    }, [rawMembers]);
+    const selectedGroupPeople = React.useMemo(() => {
+        const ids = new Set();
+        (options.groupFilters || []).forEach(group => {
+            if (selectedGroups.includes(group.groupId)) {
+                group.personIds.forEach(personId => ids.add(personId));
+            }
+        });
+        return ids;
+    }, [options.groupFilters, selectedGroups]);
 
     const preloadedList = state?.accessList?.[pClient]?.list;
 
@@ -469,12 +504,11 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
             return (a?.person_id || '').localeCompare(b?.person_id || '');
         });
 
-        if (!searchValue.trim()) {
-            return records;
-        }
-
-        return records.filter(person => searchDataIncludes(getSearchBlob(person), searchValue));
-    }, [rawMembers, personCache, memberOverrides, searchValue]);
+        return records.filter(person =>
+            (selectedGroups.length === 0 || selectedGroupPeople.has(person.person_id))
+            && (!searchValue.trim() || searchDataIncludes(getSearchBlob(person), searchValue))
+        );
+    }, [rawMembers, personCache, memberOverrides, searchValue, selectedGroups, selectedGroupPeople]);
 
     const peopleByID = React.useMemo(() => {
         const response = {
@@ -517,15 +551,91 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
 
     React.useEffect(() => {
         setRenderCount(INITIAL_RENDER_COUNT);
-    }, [searchValue, directoryPeople.length]);
+    }, [searchValue, selectedGroups, directoryPeople.length]);
 
     const displayablePeople = React.useMemo(() => {
         return directoryPeople.filter(hasDisplayName);
     }, [directoryPeople]);
 
+    const printablePersonIDs = React.useMemo(() => {
+        return displayablePeople
+            .map(person => `${person.person_id || ''}`.trim())
+            .filter(Boolean);
+    }, [displayablePeople]);
+
     const visiblePeople = React.useMemo(() => {
         return displayablePeople.slice(0, renderCount);
     }, [displayablePeople, renderCount]);
+
+    React.useEffect(() => {
+        if (!hasFieldList) { return undefined; }
+        if (!validFieldList || !directoryClient) {
+            setSnackbar({
+                severity: 'error',
+                title: 'Directory configuration error',
+                message: !validFieldList
+                    ? 'Directory field_list must be an array of {value, label} objects.'
+                    : 'A client is required to resolve directory fields.'
+            });
+            return undefined;
+        }
+
+        let active = true;
+        if (fieldCacheRef.current.signature !== fieldSignature) {
+            fieldCacheRef.current = { signature: fieldSignature, people: {}, dictionary: {} };
+        }
+        const cache = fieldCacheRef.current;
+        const missing = visiblePeople.filter(person =>
+            !cache.people[person.person_id] || cache.people[person.person_id].person !== person
+        );
+        setResolvedFields({ ...cache.people });
+
+        const resolvePerson = async (person) => {
+            if (!person.person_id) {
+                throw new Error('A directory person is missing a person ID.');
+            }
+            const values = await resolveData(directoryClient, person.person_id, fieldList.map(field => field.value), {
+                dictionaryCache: cache.dictionary,
+                address_lookup: false,
+                resolve_address: false,
+                persist_resolved_address: false
+            });
+            return { person, values, signature: fieldSignature };
+        };
+
+        const loadFields = async () => {
+            try {
+                // Populate the shared dictionary cache before resolving the remaining people in parallel.
+                for (let index = 0; index < missing.length;) {
+                    const batchSize = index === 0 ? 1 : FIELD_RESOLVE_BATCH_SIZE;
+                    const batch = missing.slice(index, index + batchSize);
+                    const results = await Promise.all(batch.map(resolvePerson));
+                    if (!active) { return; }
+                    results.forEach((result, resultIndex) => {
+                        cache.people[batch[resultIndex].person_id] = result;
+                    });
+                    setResolvedFields({ ...cache.people });
+                    const missingField = results.reduce((found, result) =>
+                        found || result.values.find(value => value?.meta?.status === 'dictionary_not_found'), null);
+                    if (missingField) {
+                        setSnackbar({
+                            severity: 'error',
+                            title: 'Directory fields could not be loaded',
+                            message: `Data Dictionary field "${missingField.meta.field_id}" was not found.`
+                        });
+                    }
+                    index += batch.length;
+                }
+            }
+            catch (error) {
+                if (active) {
+                    setSnackbar({ severity: 'error', title: 'Directory fields could not be loaded', message: error.message });
+                }
+            }
+        };
+        if (fieldList.length && missing.length) { loadFields(); }
+        return () => { active = false; };
+    }, [hasFieldList, validFieldList, directoryClient, fieldList, fieldSignature, visiblePeople]);
 
     const hasMorePeople = renderCount < displayablePeople.length;
 
@@ -650,7 +760,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
             return;
         }
 
-        if (!pClient || requestedPersonIDs.length === 0) {
+        if (!pClient || printablePersonIDs.length === 0) {
             setSnackbar({ severity: 'warning', message: 'No accounts are available to print for this directory.' });
             return;
         }
@@ -663,42 +773,33 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                     requestor: pPatient || state.session.patient_id,
                     report_title: directoryTitle,
                     paperSize: (state?.session?.directory_format?.paperSize || [563, 750]),
+                    directory_format: directoryFormat || {},
+                    hideContactInfo: !showContactInfo,
                     showImages: true,
-                    person_id: requestedPersonIDs,
+                    person_id: printablePersonIDs,
                 }
             })
         };
 
         setRequestingPrint(true);
-        let goodSubmit = true;
-        lambda
-            .invoke(invokeParams)
-            .promise()
-            //        .then((lambda_response) => {
-            //            if (lambda_response.StatusCode === 200) {
-            //                const response = JSON.parse(lambda_response.Payload);
-            //                const url = response?.body?.Location || '';
-            //                setSnackbar({
-            //                    severity: 'success',
-            //                    title: 'Directory Ready',
-            //                    message: url
-            //                        ? <span>Directory print complete. <a href={url} target='_blank' rel='noopener noreferrer' style={{ color: 'white' }}>Tap here to view it.</a></span>
-            //                        : 'Directory print has completed.'
-            //                });
-            //            }
-            //        })
-            .catch((error) => {
-                goodSubmit = false;
-                setSnackbar({ severity: 'error', title: 'Print Failed', message: `AVA encountered an error while requesting a Group Directory. Error is ${error.message}` });
-            });
-        if (goodSubmit) {
+        try {
+            const result = await lambda.invoke(invokeParams).promise();
+            const response = result?.Payload ? JSON.parse(result.Payload) : null;
+            if (result?.FunctionError || (response?.status && response.status >= 400)) {
+                throw new Error(response?.errorMessage || response?.body || 'The print service failed.');
+            }
             setSnackbar({
                 severity: 'success',
                 title: 'Directory Print Submitted',
                 message: `We'll notify you when it's ready.`
             });
         }
-        setRequestingPrint(false);
+        catch (error) {
+            setSnackbar({ severity: 'error', title: 'Print Failed', message: `AVA encountered an error while requesting a Group Directory. Error is ${error.message}` });
+        }
+        finally {
+            setRequestingPrint(false);
+        }
     }
 
     return (
@@ -712,7 +813,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                     {false && <Box className={classes.titleActions} />}
                 </Box>
 
-                <Box className={classes.topBar} display='flex' alignItems='center'>
+                <Box className={`${classes.topBar} ${hasGroupFilters ? classes.compactTopBar : ''}`} display='flex' alignItems='center'>
                     <TextField
                         className={classes.searchField}
                         label='Search & Filter'
@@ -730,18 +831,48 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                     />
                 </Box>
 
-                <Typography variant='body2' className={classes.resultCount}>
+                {hasGroupFilters &&
+                    <Box role='group' aria-label='Filter by group' >
+                        <Typography variant='caption' display='block'>Filter by group</Typography>
+                        <Box display='flex' flexWrap='wrap' style={{ maxHeight: 120, overflowY: 'auto',  marginTop: "-6px" }}>
+                            {options.groupFilters.map(group => (
+                                <FormControlLabel
+                                    key={group.groupId}
+                                    className={classes.groupFilterOption}
+                                    control={
+                                        <Checkbox
+                                            size='small'
+                                            color='primary'
+                                            className={classes.groupFilterControl}
+                                            icon={<RadioButtonUncheckedIcon className={classes.groupFilterIcon} />}
+                                            checkedIcon={<RadioButtonCheckedIcon className={classes.groupFilterIcon} />}
+                                            checked={selectedGroups.includes(group.groupId)}
+                                            onChange={() => setSelectedGroups(previous =>
+                                                previous.includes(group.groupId)
+                                                    ? previous.filter(id => id !== group.groupId)
+                                                    : [...previous, group.groupId]
+                                            )}
+                                        />
+                                    }
+                                    label={<Typography variant='caption'>{group.groupName}</Typography>}
+                                />
+                            ))}
+                        </Box>
+                    </Box>
+                }
+
+                <Typography variant={hasGroupFilters ? 'caption' : 'body2'} display='block' className={classes.resultCount}>
                     {rawMembers.length} people in this directory
                 </Typography>
-                {searchValue.trim() && (
-                    <Typography variant='body2' className={classes.resultCount}>
+                {(searchValue.trim() || selectedGroups.length > 0) && (
+                    <Typography variant={hasGroupFilters ? 'caption' : 'body2'} display='block' className={classes.resultCount}>
                         This is a filtered list. {directoryPeople.length} match{directoryPeople.length !== 1 ? 'es' : ''} found.
                     </Typography>
                 )}
             </Box>}
 
             {!showSuperSize &&
-                <Box className={classes.gridScroller} onScroll={handleGridScroll} ref={gridScrollerRef}>
+                <Box className={`${classes.gridScroller} ${hasGroupFilters ? classes.compactGridScroller : ''}`} onScroll={handleGridScroll} ref={gridScrollerRef}>
                     {directoryPeople.length === 0 && (
                         <Paper className={classes.emptyState} variant='outlined'>
                             <Typography variant='body1'>No people match your search.</Typography>
@@ -867,13 +998,40 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                                         </Box>
                                         <Box className={classes.cardBody}>
                                             <Typography variant='subtitle1' className={classes.cardName}>
-                                                {`${person.name?.first || ''} ${personLast || ''}`}
+                                                {displayName}
                                             </Typography>
                                             {roleOrTitle && (
                                                 <Typography variant='caption' color='textSecondary' style={{ marginTop: '-4px', fontWeight: 700 }}>
                                                     {roleOrTitle}
                                                 </Typography>
                                             )}
+                                            {hasFieldList ? (
+                                                validFieldList && resolvedFields[person.person_id]?.signature === fieldSignature
+                                                && resolvedFields[person.person_id]?.person === person
+                                                && fieldList.map((field, index) => {
+                                                    if (suppressContact && CONTACT_FIELD_KEYS.includes(field.value)) { return null; }
+                                                    const resolved = resolvedFields[person.person_id].values[index];
+                                                    const value = formatExportValue(resolved?.formatted);
+                                                    if (value === '' || value === null || value === undefined) { return null; }
+                                                    const isPhone = ['cell_phone', 'home_phone', 'work_phone'].includes(field.value);
+                                                    const isEmail = field.value === 'email';
+                                                    const href = isPhone ? toTelHref(value) : isEmail ? toMailtoHref(value) : '';
+                                                    const label = field.label.trim();
+                                                    const content = <>
+                                                        {(field.value === 'cell_phone' || field.value === 'home_phone') &&
+                                                            <PhoneInTalkIcon className={classes.contactIcon} />}
+                                                        {isEmail && <SendIcon className={classes.contactIcon} />}
+                                                        {`${label ? `${label}${label.endsWith(':') ? '' : ':'} ` : ''}${value}`}
+                                                    </>;
+                                                    return (
+                                                        <Typography key={`${field.value}-${index}`} variant='body2' color='textSecondary' className={classes.cardSubtext}>
+                                                            {href
+                                                                ? <a href={href} className={classes.contactLink} onClick={stopCardClick}>{content}</a>
+                                                                : content}
+                                                        </Typography>
+                                                    );
+                                                })
+                                            ) : <>
                                             {mergePartnerLabel && (
                                                 <Typography variant='caption' color='textSecondary' className={classes.cardSubtext}>
                                                     {mergePartnerLabel}
@@ -921,6 +1079,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                                                     </a>
                                                 </Typography>
                                             }
+                                            </>}
                                         </Box>
                                     </Paper>
                                 </Grid>
@@ -1068,7 +1227,7 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                     size='small'
                     startIcon={<PrintIcon fontSize='small' />}
                     onClick={handlePrintDirectory}
-                    disabled={requestingPrint || requestedPersonIDs.length === 0}
+                    disabled={requestingPrint || printablePersonIDs.length === 0}
                 >
                     {requestingPrint ? 'Submitting...' : 'Print'}
                 </Button>

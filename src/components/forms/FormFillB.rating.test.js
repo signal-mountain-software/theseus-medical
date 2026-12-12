@@ -25,8 +25,8 @@ jest.mock('../../util/AVAUtilities', () => ({
     ? { person_id: 'person', name: { first: 'Test', last: 'Person' }, groups: [] } : null),
   cl: jest.fn(),
   deepCopy: value => JSON.parse(JSON.stringify(value)),
-  isEmpty: value => value == null || value === '' || (Array.isArray(value) && !value.length),
-  makeArray: value => value == null ? [] : [value].flat(),
+  isEmpty: value => value == null || value === '' || (typeof value === 'object' && !Object.keys(value).length),
+  makeArray: (value, delimiter) => value == null ? [] : typeof value === 'string' && delimiter ? value.split(delimiter) : [value].flat(),
   isObject: value => value !== null && typeof value === 'object' && !Array.isArray(value),
   recordExists: value => !!value?.Item,
   titleCase: value => value,
@@ -119,6 +119,52 @@ it('honors custom end tags, selects a bubble on click, and stores a plain intege
   await wait(() => expect(updateDocument).toHaveBeenCalled());
   const [[{ docData }]] = updateDocument.mock.calls;
   expect(docData.field_values.a).toBe(4);
+});
+
+it('saves a mapped field to the existing session placeholder', async () => {
+  getDb.mockImplementation(async ({ TableName }) => {
+    if (TableName === 'People') { return { person_id: 'person', client_id: 'client', groups: [] }; }
+    if (TableName === 'SessionsV2') { return { session_id: 'person', client_id: 'client' }; }
+    return null;
+  });
+  const mappedForm = {
+    ...form,
+    fields: { a: { ...form.fields.a, value: { saveAs: 'sessionRec.preferences.alerts.rating' } } },
+  };
+  render(<FormFillB request={{ form_id: 'form', previewFormRec: mappedForm, consistentAccountReads: true }} onClose={jest.fn()} />);
+  await screen.findByText('How was today?');
+  fireEvent.click(screen.getByLabelText('a_4'));
+  fireEvent.click(screen.getByText('Finish'));
+  await screen.findByText('This form is complete!');
+  fireEvent.click(screen.getByRole('button', { name: 'Complete' }));
+  await wait(() => expect(dbClient.put).toHaveBeenCalledWith({
+    TableName: 'SessionsV2',
+    Item: { session_id: 'person', client_id: 'client', preferences: { alerts: { rating: 4 } } },
+  }));
+  expect(getDb).toHaveBeenCalledWith(expect.objectContaining({ TableName: 'People', ConsistentRead: true }));
+  expect(getDb).toHaveBeenCalledWith(expect.objectContaining({ TableName: 'SessionsV2', ConsistentRead: true }));
+});
+
+it('uses initial field values for a new form, but not when reopening a saved document', async () => {
+  const { unmount } = render(<FormFillB request={{
+    form_id: 'form', previewFormRec: form, initialFieldValues: { a: '2' }
+  }} onClose={jest.fn()} />);
+  await screen.findByText('How was today?');
+  expect(screen.getByLabelText('a_2')).toHaveAttribute('aria-pressed', 'true');
+  unmount();
+
+  const savedDocument = {
+    document_id: 'doc', form_type: 'form', pertains_to: 'person',
+    status: 'in_process', form_stage: 'default', field_values: { a: 4 }, history: []
+  };
+  dbClient.get.mockImplementation(({ TableName }) => ({
+    promise: async () => TableName === 'DocumentMaster' ? { Item: savedDocument } : {}
+  }));
+  render(<FormFillB request={{
+    form_id: 'form', document_id: 'doc', previewFormRec: form, initialFieldValues: { a: 2 }
+  }} onClose={jest.fn()} />);
+  await screen.findByText('How was today?');
+  expect(screen.getByLabelText('a_4')).toHaveAttribute('aria-pressed', 'true');
 });
 
 it('coerces a stored text rating into its numeric selection when reopening the document', async () => {

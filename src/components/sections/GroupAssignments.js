@@ -4,7 +4,7 @@ import useSession from '../../hooks/useSession';
 import { deepCopy, isMobile } from '../../util/AVAUtilities';
 import { addMember, removeMember, expandGroupIdsWithAncestors } from '../../util/AVAGroups';
 
-import { Typography, Checkbox, Box } from '@material-ui/core';
+import { Typography, Checkbox, Box, IconButton } from '@material-ui/core';
 import { AVATextStyle } from '../../util/AVAStyles';
 // Same "eyeball" convention GroupControl's hierarchy trees use: Visibility = children are
 // hidden, tap to reveal; VisibilityOff = children are showing, tap to hide them again.
@@ -15,13 +15,17 @@ import ExpandLessIcon from '@material-ui/icons/VisibilityOff';
 // reads as an error/warning color in either light or dark mode.
 const MEMBER_HIGHLIGHT_COLOR = '#bd2ca5';
 
-export default ({ currentValues, updateField, reactData, updateReactData }) => {
+export default ({ currentValues, updateField, reactData, updateReactData, groupPicker }) => {
 
   const { state } = useSession();
 
   const isMounted = React.useRef(false);
 
   const updateGroupList = async (clicked_group) => {
+    if (groupPicker) {
+      groupPicker.onToggle(clicked_group.id || clicked_group.group_id);
+      return;
+    }
     const reactUpdObj = null;
     const personId = currentValues.peopleRec.person_id;
     const clientId = currentValues.peopleRec.client_id || state.session.client_id;
@@ -140,7 +144,7 @@ export default ({ currentValues, updateField, reactData, updateReactData }) => {
   return (
     <Box
       key={`GroupSection_masterBox`}
-      flexGrow={2} px={2} pt={2} pb={4} display='flex' flexDirection='column'
+      flexGrow={2} px={groupPicker ? 0 : 2} pt={2} pb={4} display='flex' flexDirection='column'
     >
       {reactData.groupObj && <React.Fragment>
         {(() => {
@@ -165,16 +169,16 @@ export default ({ currentValues, updateField, reactData, updateReactData }) => {
                   padding: { left: 0 }
                 })}
               >
-                {`Current Groups`}
+                {groupPicker ? 'Selected Groups' : 'Current Groups'}
               </Typography>
               <Box display='flex'
                 marginLeft='0px'
                 marginTop='8px'
                 flexDirection='column' justifyContent='center' alignItems='flex-start'
               >
-                {(referenceRows.length === 0)
+                {(referenceRows.length === 0 && !groupPicker?.unavailableIds?.length)
                   ? <Typography style={AVATextStyle({ size: 0.9, color: 'gray' })}>
-                    {'Not currently a member of any administrative group.'}
+                    {groupPicker ? 'No groups selected.' : 'Not currently a member of any administrative group.'}
                   </Typography>
                   : referenceRows.map((gObj, ndx) => {
                     const isMember = memberIds.has(gObj.id);
@@ -199,6 +203,13 @@ export default ({ currentValues, updateField, reactData, updateReactData }) => {
                     );
                   })
                 }
+                {groupPicker?.unavailableIds?.map(id => (
+                  <Box key={id} display="flex" alignItems="center">
+                    <Typography style={AVATextStyle({ bold: true, color: MEMBER_HIGHLIGHT_COLOR })}>
+                      {`${id} (not accessible)`}
+                    </Typography>
+                  </Box>
+                ))}
               </Box>
             </React.Fragment>
           );
@@ -210,7 +221,7 @@ export default ({ currentValues, updateField, reactData, updateReactData }) => {
             padding: { left: 0 }
           })}
         >
-          {`Update Group Memberships below`}
+          {groupPicker ? 'Update Group Selections below' : 'Update Group Memberships below'}
         </Typography>
         <Box display='flex'
           marginLeft='0px'
@@ -229,23 +240,32 @@ export default ({ currentValues, updateField, reactData, updateReactData }) => {
                 // the always-visible top 2 levels - at the top (minLevel) level, its immediate
                 // children sit at relLevel 1, which is always shown regardless of expand state,
                 // so the icon would toggle nothing and is hidden rather than shown as dead UI.
-                const hasCollapsibleChildren = !gObj.selectable && (gObj.level > minLevel);
+                const hasCollapsibleChildren = (groupPicker
+                  ? adminHierarchy.some(group => group.belongs_to === gObj.id)
+                  : !gObj.selectable) && (gObj.level > minLevel);
                 const isExpanded = expandedGroups.has(gObj.id);
+                const canSelect = groupPicker
+                  ? !groupPicker.nonLeafIds.has(gObj.id) && (groupPicker.accessibleIds.has(gObj.id) || isMember)
+                  : gObj.selectable;
+                const reserveCheckbox = groupPicker && (gObj.id !== '__TOP__' || canSelect);
+                const checkbox = canSelect && (
+                  <Checkbox
+                    size="small"
+                    disabled={!!groupPicker && (!groupPicker.accessibleIds.has(gObj.id) || groupPicker.disabled)}
+                    inputProps={{ 'aria-label': gObj.name }}
+                    onClick={async () => { await updateGroupList(gObj); }}
+                    checked={isMember}
+                  />
+                );
                 return (
                   <Box
                     display='flex'
-                    style={{ height: 40, marginLeft: `${gObj.level * (isMobile() ? 16 : 24) - (gObj.selectable ? 8 : 0)}px` }}
+                    style={{ height: 40, marginLeft: `${gObj.level * (isMobile() ? 16 : 24) - (groupPicker ? (reserveCheckbox ? 8 : 0) : (gObj.selectable ? 8 : 0))}px` }}
                     flexDirection='row' justifyContent='flex-start'
                     alignItems='center'
                     key={`admin-${ndx}`}
                   >
-                    {gObj.selectable &&
-                      <Checkbox
-                        size="small"
-                        onClick={async () => { await updateGroupList(gObj); }}
-                        checked={isMember}
-                      />
-                    }
+                    {reserveCheckbox ? <Box style={{ width: 34, flexShrink: 0 }}>{checkbox}</Box> : checkbox}
                     <Typography style={AVATextStyle({
                       margin: { left: 0 },
                       padding: { left: 0 },
@@ -256,32 +276,22 @@ export default ({ currentValues, updateField, reactData, updateReactData }) => {
                       {gObj.name}
                     </Typography>
                     {hasCollapsibleChildren && (
-                      isExpanded ? (
-                        <ExpandLessIcon
-                          style={{ fontSize: '1.1rem', marginLeft: '0.4rem', cursor: 'pointer' }}
-                          onClick={() => {
-                            setExpandedGroups(prev => {
-                              const next = new Set(prev);
-                              next.delete(gObj.id);
-                              return next;
-                            });
-                          }}
-                        />
-                      ) : (
-                        <ExpandMoreIcon
-                          style={{ fontSize: '1.1rem', marginLeft: '0.4rem', cursor: 'pointer' }}
-                          onClick={() => {
-                            setExpandedGroups(prev => new Set(prev).add(gObj.id));
-                          }}
-                        />
-                      )
+                      <IconButton size="small" aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${gObj.name}`}
+                        onClick={() => setExpandedGroups(prev => {
+                          const next = new Set(prev);
+                          if (isExpanded) { next.delete(gObj.id); } else { next.add(gObj.id); }
+                          return next;
+                        })}>
+                        {isExpanded ? <ExpandLessIcon style={{ fontSize: '1.1rem' }} />
+                          : <ExpandMoreIcon style={{ fontSize: '1.1rem' }} />}
+                      </IconButton>
                     )}
                   </Box>
                 );
               });
           })()}
         </Box>
-        <Typography style={
+        {!groupPicker && <React.Fragment><Typography style={
           AVATextStyle({
             size: 1.2,
             margin: { top: 2, left: 0 },
@@ -323,7 +333,7 @@ export default ({ currentValues, updateField, reactData, updateReactData }) => {
               </Typography>
             </Box>
           ))}
-        </Box>
+        </Box></React.Fragment>}
       </React.Fragment>}
     </Box>
   );

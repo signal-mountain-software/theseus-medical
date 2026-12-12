@@ -4,6 +4,7 @@ import MainMenuV3 from './MainMenuV3';
 import { dbClient } from '../../util/AVAUtilities';
 
 let mockAccountClass = 'admin';
+let mockTileUI = false;
 jest.mock('@aws-amplify/auth', () => ({ Auth: {} }));
 jest.mock('react-cookie', () => ({ useCookies: () => [{}, jest.fn(), jest.fn()] }));
 jest.mock('react-idle-timer', () => ({ useIdleTimer: () => ({ start: jest.fn(), reset: jest.fn(), pause: jest.fn() }) }));
@@ -12,7 +13,7 @@ jest.mock('../../hooks/useWebPrompt', () => () => [null, null, jest.fn()]);
 jest.mock('../../hooks/useSession', () => () => ({
   state: {
     user: { account_class: mockAccountClass },
-    session: { client_id: 'client', user_id: 'user', patient_id: 'user', client_style: {}, expireAt: 0 },
+    session: { client_id: 'client', user_id: 'user', patient_id: 'user', client_style: { ui_tiles: mockTileUI }, expireAt: 0 },
     roles: [],
     groups: { adminHierarchy: [] },
     accessList: {}
@@ -63,7 +64,17 @@ jest.mock('../forms/MultiObservationFormC', () => () => null);
 jest.mock('../dialogs/RequestDashboardV3', () => () => null);
 jest.mock('../dialogs/IosInstall', () => () => null);
 jest.mock('../dialogs/ShowMenuB', () => () => null);
-jest.mock('./QuickSearch', () => props => (
+jest.mock('../dialogs/MenuActivityField', () => {
+  const actual = jest.requireActual('../dialogs/MenuActivityField');
+  return {
+    __esModule: true,
+    ...actual,
+    default: ({ value, onChange }) => <input aria-label='Activity code' value={value} onChange={event => onChange(event.target.value)} />
+  };
+});
+jest.mock('./QuickSearch', () => props => !props.options ? (
+  <div data-testid='quick-search'><button onClick={() => props.onClose([])}>Close search</button></div>
+) : (
   <div data-testid='access-picker'>
     <span>{props.options.title}</span>
     <span data-testid='picker-selections'>{JSON.stringify(props.reactData.selections)}</span>
@@ -77,11 +88,15 @@ let menuRec;
 let openViaAlert;
 let openAddMenu;
 let initialAddType;
+let initialAdminAction;
+let showMenuOnly;
 const realUseState = React.useState;
 
 beforeEach(() => {
   jest.clearAllMocks();
   mockAccountClass = 'admin';
+  mockTileUI = false;
+  document.createRange = () => ({ setStart: () => {}, setEnd: () => {}, commonAncestorContainer: document.body });
   window.matchMedia = jest.fn(() => ({ matches: false, addListener: jest.fn(), removeListener: jest.fn() }));
   menuRec = {
     menu_id: 'menu1', menu_itemType: 'menu',
@@ -92,6 +107,8 @@ beforeEach(() => {
   openViaAlert = false;
   openAddMenu = false;
   initialAddType = null;
+  initialAdminAction = '';
+  showMenuOnly = false;
   // Isolate the editor from menu bootstrapping, polling, and session-policy effects.
   jest.spyOn(React, 'useEffect').mockImplementation(() => {});
   jest.spyOn(React, 'useState').mockImplementation(initial => {
@@ -99,10 +116,11 @@ beforeEach(() => {
       const state = realUseState({
         ...initial,
         loading: false,
-        editDescriptionDialog: !openViaAlert && !openAddMenu,
+        editDescriptionDialog: !openViaAlert && !openAddMenu && !showMenuOnly,
         addMenuDialog: openAddMenu,
         addMenuDialogTitle: 'New Function',
         addMenuDialogType: initialAddType,
+        addMenuDialogAdminAction: initialAdminAction,
         addMenuDialogParent: 'menu1',
         addMenuDialogLevel: 1,
         addMenuDialogAvailableTo: ['group:team'],
@@ -116,7 +134,7 @@ beforeEach(() => {
             description_short: 'Resources',
             available_to: menuRec.available_to,
             allow_add: menuRec.allow_add,
-            activity: !!menuRec.activity,
+            activity: menuRec.activity || '',
             call_exists: Object.prototype.hasOwnProperty.call(menuRec, 'call'),
             call: menuRec.call || null,
           }
@@ -143,6 +161,39 @@ afterEach(() => jest.restoreAllMocks());
 
 const menuInput = label => screen.getByLabelText(label);
 
+it.each([
+  ['function', 'daily', 'Activity'],
+  ['function', '', 'Activity'],
+  ['function', null, 'function'],
+  ['function', undefined, 'function'],
+  ['link', 'daily', 'link'],
+])('shows %s with activity %s as %s in the item details', (type, activity, expected) => {
+  showMenuOnly = true;
+  menuRec.menu_itemType = type;
+  menuRec.activity = activity;
+  menuRec.description = { short: 'Details Card', long: 'Details Card' };
+  render(<MainMenuV3 />);
+  fireEvent.contextMenu(screen.getByText('Details Card'));
+  expect(screen.getByText(new RegExp(`Type: ${expected}`))).toBeInTheDocument();
+});
+
+it.each([
+  ['add', 'Add Something New', 'Title', 'Add'],
+  ['edit', 'Edit Menu Item', 'Short description', 'Save'],
+])('keeps the %s dialog header and actions outside the scrolling content', (mode, heading, field, action) => {
+  openAddMenu = mode === 'add';
+  render(<MainMenuV3 />);
+  const header = screen.getByText(heading).parentElement;
+  const content = screen.getByText(field, { selector: 'label' }).closest('[style*="overflow-y"]');
+  const footer = screen.getByRole('button', { name: action }).parentElement;
+  expect(header.parentElement).toBe(content.parentElement);
+  expect(footer.parentElement).toBe(content.parentElement);
+  expect(content).toHaveStyle('overflow-y: auto; min-height: 0');
+  expect(header).toHaveStyle('flex-shrink: 0');
+  expect(footer).toHaveStyle('flex-shrink: 0');
+  expect(content.parentElement).toHaveStyle('overflow: hidden; min-height: 0');
+});
+
 it('allows a master to create a Function card through the main menu', async () => {
   mockAccountClass = 'master';
   openAddMenu = true;
@@ -161,6 +212,211 @@ it('allows a master to create a Function card through the main menu', async () =
   await wait(() => expect(editorState.addMenuDialog).toBe(false));
   expect(editorState.addMenuDialogFunctionTarget).toBe('');
   expect(editorState.addMenuDialogFunctionParamsText).toBe('{}');
+});
+
+it('creates an activity menu item using an eligible client activity', async () => {
+  mockAccountClass = 'master';
+  openAddMenu = true;
+  dbClient.get.mockImplementation(({ TableName, Key }) => ({ promise: async () => ({
+    Item: TableName === 'Activities' ? { client_id: 'client', activity_code: Key.activity_code, type: 'observation_form' }
+      : Key.menu_id === 'menu1' ? menuRec : undefined,
+  }) }));
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Activity'));
+  fireEvent.change(screen.getByLabelText('Activity code'), { target: { value: 'health' } });
+  fireEvent.click(screen.getByText('Add'));
+  await wait(() => expect(dbClient.put).toHaveBeenCalled());
+  expect(dbClient.put.mock.calls[0][0].Item).toMatchObject({ menu_itemType: 'function', activity: 'health' });
+  expect(dbClient.put.mock.calls[0][0].Item).not.toHaveProperty('call');
+  expect(dbClient.get).toHaveBeenCalledWith(expect.objectContaining({
+    TableName: 'Activities', Key: { client_id: 'client', activity_code: 'health' }, ConsistentRead: true
+  }));
+});
+
+it('prevents duplicate adds and cancellation while validating an activity', async () => {
+  mockAccountClass = 'master';
+  openAddMenu = true;
+  let resolveActivity;
+  dbClient.get.mockImplementation(({ TableName, Key }) => ({ promise: () => TableName === 'Activities'
+    ? new Promise(resolve => { resolveActivity = resolve; })
+    : Promise.resolve({ Item: Key.menu_id === 'menu1' ? menuRec : undefined }) }));
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Activity'));
+  fireEvent.change(screen.getByLabelText('Activity code'), { target: { value: 'health' } });
+  fireEvent.click(screen.getByText('Add'));
+  await wait(() => expect(screen.getByText('Add').closest('button')).toBeDisabled());
+  expect(screen.getByText('Cancel').closest('button')).toBeDisabled();
+  fireEvent.click(screen.getByText('Add'));
+  resolveActivity({ Item: { type: 'observation_form' } });
+  await wait(() => expect(dbClient.put).toHaveBeenCalledTimes(1));
+  expect(dbClient.get.mock.calls.filter(([request]) => request.TableName === 'Activities')).toHaveLength(1);
+});
+
+it('edits an activity code with conflict protection and retains the existing call', async () => {
+  mockAccountClass = 'master';
+  openViaAlert = true;
+  menuRec.menu_itemType = 'function';
+  menuRec.activity = 'old';
+  menuRec.call = { target: 'ShowGroup', params: {} };
+  dbClient.get.mockImplementation(({ TableName }) => ({ promise: async () => ({
+    Item: TableName === 'Activities' ? { type: 'multi_observation_type4' } : menuRec
+  }) }));
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  expect(screen.getByLabelText('Activity code')).toHaveValue('old');
+  expect(screen.getByLabelText('Activity code').parentElement).toHaveStyle('margin-bottom: 16px');
+  fireEvent.change(screen.getByLabelText('Activity code'), { target: { value: 'new' } });
+  fireEvent.click(screen.getByText('Save'));
+  await wait(() => expect(dbClient.update).toHaveBeenCalled());
+  expect(dbClient.update.mock.calls[0][0]).toMatchObject({
+    ConditionExpression: '#activity = :originalActivity',
+    ExpressionAttributeValues: { ':activity': 'new', ':originalActivity': 'old' },
+  });
+  expect(dbClient.update.mock.calls[0][0].UpdateExpression).not.toContain('#call');
+  await wait(() => expect(menuRec.activity).toBe('new'));
+  expect(menuRec.call.target).toBe('ShowGroup');
+});
+
+it('preserves an unchanged legacy activity code without validating it', async () => {
+  mockAccountClass = 'master';
+  openViaAlert = true;
+  menuRec.menu_itemType = 'function';
+  menuRec.activity = 'legacy';
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  fireEvent.click(screen.getByText('Save'));
+  await wait(() => expect(dbClient.update).toHaveBeenCalled());
+  expect(dbClient.update.mock.calls[0][0].UpdateExpression).not.toContain('#activity');
+  expect(dbClient.get).not.toHaveBeenCalledWith(expect.objectContaining({ TableName: 'Activities' }));
+  expect(menuRec.activity).toBe('legacy');
+});
+
+it('keeps an activity edit open on a concurrent change', async () => {
+  mockAccountClass = 'master';
+  openViaAlert = true;
+  menuRec.menu_itemType = 'function';
+  menuRec.activity = 'old';
+  dbClient.get.mockImplementation(() => ({ promise: async () => ({ Item: { type: 'observation_form' } }) }));
+  dbClient.update.mockImplementation(() => ({ promise: async () => {
+    const error = new Error('conflict');
+    error.code = 'ConditionalCheckFailedException';
+    throw error;
+  } }));
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  fireEvent.change(screen.getByLabelText('Activity code'), { target: { value: 'new' } });
+  fireEvent.click(screen.getByText('Save'));
+  expect(await screen.findByText(/activity was changed by someone else/)).toBeInTheDocument();
+  expect(screen.getByLabelText('Activity code')).toHaveValue('new');
+  expect(menuRec.activity).toBe('old');
+});
+
+it('prevents cancelling or changing an activity while its edit is being validated', async () => {
+  mockAccountClass = 'master';
+  openViaAlert = true;
+  menuRec.menu_itemType = 'function';
+  menuRec.activity = 'old';
+  let resolveActivity;
+  dbClient.get.mockImplementation(() => ({ promise: () => new Promise(resolve => { resolveActivity = resolve; }) }));
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Edit menu item'));
+  fireEvent.change(screen.getByLabelText('Activity code'), { target: { value: 'new' } });
+  fireEvent.click(screen.getByText('Save'));
+  await wait(() => expect(screen.getByText('Save').closest('button')).toBeDisabled());
+  expect(screen.getByText('Cancel').closest('button')).toBeDisabled();
+  expect(screen.getByLabelText('Activity code')).toBeDisabled();
+  fireEvent.click(screen.getByText('Save'));
+  resolveActivity({ Item: { type: 'observation_form' } });
+  await wait(() => expect(dbClient.update).toHaveBeenCalledTimes(1));
+  await wait(() => expect(editorState.editDescriptionDialog).toBe(false));
+});
+
+it.each([null, 'show_calendar'])('rejects missing or ineligible activity %s before saving', async type => {
+  mockAccountClass = 'master';
+  openAddMenu = true;
+  dbClient.get.mockImplementation(() => ({ promise: async () => ({ Item: type ? { type } : undefined }) }));
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Activity'));
+  fireEvent.change(screen.getByLabelText('Activity code'), { target: { value: 'invalid' } });
+  fireEvent.click(screen.getByText('Add'));
+  expect(await screen.findByText(/no longer exists or is not an eligible/)).toBeInTheDocument();
+  expect(dbClient.put).not.toHaveBeenCalled();
+});
+
+it('does not offer or create activities for a non-master account', async () => {
+  openAddMenu = true;
+  initialAddType = 'activity';
+  render(<MainMenuV3 />);
+  expect(screen.queryByLabelText('Activity')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText('Add'));
+  expect(await screen.findByText('Only master accounts can create Activity menu items.')).toBeInTheDocument();
+  expect(dbClient.put).not.toHaveBeenCalled();
+});
+
+it('creates an Admin item through the main menu', async () => {
+  openAddMenu = true;
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByLabelText('Admin item'));
+  fireEvent.change(screen.getByLabelText('Administration action'), { target: { value: 'Quick Search' } });
+  fireEvent.click(await screen.findByRole('option', { name: 'Quick Search' }));
+  fireEvent.click(screen.getByText('Add'));
+  await wait(() => expect(dbClient.put).toHaveBeenCalled());
+  expect(dbClient.put.mock.calls[0][0].Item).toMatchObject({
+    menu_itemType: 'admin_item', admin_action: 'quick_search',
+  });
+  expect(dbClient.put.mock.calls[0][0].Item).not.toHaveProperty('children');
+  await wait(() => expect(editorState.addMenuDialog).toBe(false));
+  expect(editorState.addMenuDialogAdminAction).toBe('');
+});
+
+it('requires a selected administration action in the main menu', async () => {
+  openAddMenu = true;
+  initialAddType = 'admin_item';
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByText('Add'));
+  expect(await screen.findByText('Please select an administration action.')).toBeInTheDocument();
+  expect(dbClient.put).not.toHaveBeenCalled();
+});
+
+it('blocks injected Admin item creation by non-administrative accounts', async () => {
+  mockAccountClass = 'patient';
+  openAddMenu = true;
+  initialAddType = 'admin_item';
+  initialAdminAction = 'quick_search';
+  render(<MainMenuV3 />);
+  expect(screen.queryByLabelText('Admin item')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText('Add'));
+  expect(await screen.findByText('Only administrative accounts can create Admin items.')).toBeInTheDocument();
+  expect(dbClient.put).not.toHaveBeenCalled();
+});
+
+it.each(['switch_client', 'register_session', 'toggle_notifications', 'unknown_action'])(
+  'does not run unavailable administration action %s from a card', async action => {
+    showMenuOnly = true;
+    menuRec.menu_itemType = 'admin_item';
+    menuRec.admin_action = action;
+    menuRec.description = { short: 'Admin Card', long: 'Admin Card' };
+    render(<MainMenuV3 />);
+    fireEvent.click(screen.getByText('Admin Card'));
+    expect(await screen.findByText(/not available for your current account or device/)).toBeInTheDocument();
+    expect(editorState.showClientSelect).toBe(false);
+    expect(editorState.showRedeemCodePrompt).toBe(false);
+  }
+);
+
+it.each([false, true])('runs quick search from a card and hidden menu (tile mode: %s)', tileMode => {
+  mockTileUI = tileMode;
+  showMenuOnly = true;
+  menuRec.menu_itemType = 'admin_item';
+  menuRec.admin_action = 'quick_search';
+  menuRec.description = { short: 'Search Card', long: 'Search Card' };
+  render(<MainMenuV3 />);
+  fireEvent.click(screen.getByText('Search Card'));
+  expect(editorState.showQuickSearch).toBe(true);
+  fireEvent.click(screen.getByText('Close search'));
+  expect(editorState.showQuickSearch).toBe(false);
+  fireEvent.click(screen.getByText('Quick Search'));
+  expect(editorState.showQuickSearch).toBe(true);
 });
 
 it.each(['admin', 'support', 'patient'])('hides the Function radio and blocks injected Function creation for %s', async accountClass => {

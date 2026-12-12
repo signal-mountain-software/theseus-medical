@@ -37,6 +37,53 @@ The usual title, color, and visibility controls still apply.
 entry to preview its target and params, or select it to populate the editable
 fields. Copying does not change title, color, or access. Function creation is
 master-only; the new card's `available_to` rules determine who can see it.
+Master accounts can also edit an existing Function's target and params from
+its menu-item editor. These fields are hidden for other account classes, items
+with an `activity` value, and MessageForm functions with a nonempty recipients
+array (which use the one-tap message editor instead).
+
+Master accounts can add an **Activity** item or change an existing activity
+item's code. The selector lists the client's `observation_form` and
+`multi_observation*` activities; a changed selection is revalidated before
+saving. Activity items remain function records with an `activity` code, and
+continue to launch `MultiObservationFormD` regardless of the activity's type.
+Existing unsupported codes remain unchanged unless replaced.
+The add and edit dialogs keep their headers and actions fixed while their content scrolls.
+
+## Account Types and Authorization Codes
+
+Add a Function menu item with target `AccountAuthorizationManager` and params
+`{}` to manage account types and authorization codes for the active client.
+Set the menu item's visibility appropriately for administrators.
+
+Account types are entries in the `new_account_form` customization. Each has a
+description, person type, accessible default groups, and an active form; the
+form selector can also create a new form. Authorization codes are individual
+`PreAuthorization` records. Codes are case-insensitive; new and renamed codes
+are stored lowercase. Renaming invalidates previously shared codes and links;
+uses already in progress may not be recorded.
+Select a code in the left-hand list to assign account types on the right, then
+save the code. Account types can be created or edited in their own dialog
+without losing an in-progress code draft.
+Default groups are selected in the same expandable hierarchy used by People
+Maintenance. Select leaf groups; their ancestors are included automatically and
+removed when no selected descendants remain. Changes are saved with the
+account type, not to a person.
+New codes default to `one_time_use: false`; existing values are preserved when
+editing or renaming and can be changed directly in the database if needed.
+
+On save, a missing or empty `multiples` policy defaults to `prohibited`;
+existing values are retained. Redemption of multiple account types is not yet
+supported. Use a single account type for codes needed now.
+
+## Administration Menu Items
+
+Administrators, support staff, and master accounts can add an **Admin item**
+from either add-item dialog. Choose an administration action and set the
+card's title and visibility. The record stores `menu_itemType: "admin_item"`
+and an `admin_action` identifier. Actions retain the same account, session,
+and device availability checks as the administration menu; an unavailable
+action displays a warning instead of running.
 
 ## Administrative Field Prompts
 
@@ -209,6 +256,19 @@ type. URL and login-preauthorization entry points retain their existing
 verification requirements, and authorization must name the supplied
 `account_type`. An absent or null prop preserves the existing selection flow.
 
+An account type may specify `form_id` to use FormFillB. For a manually selected
+new account, including one created through preauthorization, QuickAdd creates
+People and SessionsV2 placeholders before opening the form. Matching
+preauthorization field names are used as initial form answers. Form-mapped
+session fields are retained when account setup finishes. New placeholders remain
+marked incomplete until setup succeeds; an abandoned placeholder reserves its
+user ID and requires support to resolve if encountered in a later lookup.
+A form-backed configuration does not need a `field_list`.
+New form-backed accounts first show **Choose a User ID**; leaving it blank
+generates an ID. Existing accounts retain their ID and do not show that prompt.
+Legacy `field_list` account types only offer a User ID choice when the list
+includes `*user_id`; without it, the ID is generated automatically.
+
 ## Form Group Removals
 
 FormFillB's stage `on_complete_groups` / `on_entry_groups` rules and final-save
@@ -251,15 +311,124 @@ a failure can leave partially applied removals.
 
 ## Login Account-Creation Authorization
 
-LoginModuleV2 always opens the authorization-code step for new accounts.
+The opening screen offers **Sign In** and **Create Account**.
+A recognized User ID follows normal sign-in, or tells a create-account user
+to sign in instead. Email and phone entries are checked against PeopleAccounts.
+Email/phone sign-in shows the same conditional-send confirmation and code-entry
+screens for known and unknown contacts. Unknown contacts receive no code and
+cannot pass verification. Lookup/delivery errors are logged, but do not disclose
+contact existence on these screens. Known contacts still require successful TFA
+before account selection, including clients with `no_tfa`. Returning from code
+entry invalidates pending requests so late delivery cannot affect another attempt.
+Recognized User IDs retain their existing password/login path.
+
+Create Account with a known contact requires successful TFA before additional-account
+creation. The code is sent through the normal
+`sendMessages`/Mailman path using a matching People record and delivery method.
+An account is chosen only if its delivery contact matches the entered contact.
+
+Manual login begins with only **Sign In** and **Create Account** buttons.
+After selecting a path, users enter a User ID, email address, or phone number
+for sign-in. The Create Account screen collects an email address or phone
+number, a second **Confirm e-Mail Address or Phone Number** field, and an
+authorization code together. Confirmation must match before account lookup or
+security-code delivery, with email case/whitespace and phone formatting normalized.
+**Back** returns to path selection; submitting the identifier (including with
+Enter) continues the selected path through the existing flow.
+
+Before a font preference is loaded, AVATextStyle uses a 1rem base.
+Loading a SessionsV2 record applies `customizations.font_size` (minimum 1rem,
+or 1rem if absent). This can happen before password/code verification.
+Dialog-specific size multipliers still apply.
+
+After verification, sign-in users choose their matching account. Create-account
+users with matching accounts can return, sign in, or create an additional
+account. Unknown contacts proceed directly to new-account authorization after
+the inline confirmation. Confirmation checks typing, not contact ownership.
+The Create Account screens still differ for known/unknown contacts and disclose
+contact existence; this trade-off is accepted for that workflow.
+
+After creating accounts, the user returns to the sign-in prompt without an
+automatic `?user=` login. New accounts created without prior TFA have
+`SessionsV2.require_contact_verification` set to true. Their first sign-in
+requires TFA even when entering a User ID or using a client with `no_tfa`;
+URL/cookie automatic login is blocked until verification. The flag is cleared
+only after successful TFA and a successful session update. Other existing
+URL/cookie sign-in behavior is unchanged.
+
+Create Account collects the authorization code on the initial contact form,
+but validates it only when proceeding with account creation, after the existing
+contact/account checks. It does not open a separate authorization-code step.
 When `client_style.preAuth.require_pre_auth` is truthy, a code must be entered
 manually, and the instructions name the client to contact for help.
-When that setting is missing or falsy, the user can enter a code or tap **Skip**
-beside **Continue**. Skip validates `client_style.preAuth.default_code` within
-the current client's PreAuthorization records and passes the matched code to
-QuickAdd through the existing `login_preauth` flow. It does not create an
-account without a valid code. Missing or unrecognized defaults show a warning
-and leave the user at the prompt to enter a valid code.
+When that setting is missing or falsy, the code field is optional; leaving it
+blank uses `client_style.preAuth.default_code`. Entered or default codes are
+validated against PreAuthorization and passed to QuickAdd through the existing
+`login_preauth` flow. It does not create an account without a valid code.
+Missing or unrecognized defaults show a warning on the same form. Correcting a
+code retains completed contact checks; changing the contact requires new checks.
+Creating an account from the sign-in account-selection screen retains the
+separate authorization-code step, including **Skip** for optional codes.
+
+`PreAuthorization.preauth_data.account_type` accepts a string or an array of
+strings. One type is applied directly; multiple types use QuickAdd's existing
+account-type selector, limited to those authorized types. Seeded answers,
+group assignments, and code-use tracking are retained after selection.
+
+Form-backed account creation pre-creates People and SessionsV2 records before
+opening FormFillB. The primary new account's People record includes the login
+email in `contact_info.email.address` or the normalized phone number in
+`contact_info.cell.number`, whether or not pre-creation TFA was required.
+FormFillB can load this contact, and changes made in the form are retained.
+The login contact is not copied to subsequent family-member accounts.
+If the session has no user or no `account_class`, FormFillB
+uses a local user view with `account_class: "local"` without changing the shared
+session or granting administrative access. If the session itself is missing,
+FormFillB uses the request's client and person IDs for its local session view.
+
+No direct-contact Mailman route or temporary People record for code delivery is needed.
+
+## Photo directory card fields
+
+Set `state.session.directory_format.field_list` to an ordered array of
+`{ value, label }` objects, where `value` is a DataDictionaryV3 `field_key`.
+For example:
+
+```json
+[
+  { "value": "cell_phone", "label": "Cell" },
+  { "value": "email", "label": "Email" }
+]
+```
+
+The photo, name and available `role_or_title` always appear. The configured
+fields replace the other default card lines; an empty array shows no additional
+lines. Without `field_list`, the existing card layout is used, and `addressStyle`
+can be `*none`, `apartment_suite`, or `short` for both on-screen and printed
+cards. Values are
+resolved using the client's dictionary, and empty values are omitted. Cell and
+home phone and email have icons and links; work phone has a link but no icon.
+The `cell_phone`, `home_phone`, `work_phone`, and `email` keys are hidden when
+contact information is suppressed. Other configured keys remain visible, so
+avoid using other keys for contact data in a no-contact directory. The photo
+directory's Print action passes this configuration and its contact visibility
+setting to the print Lambda. The PDF also continues to honor each person's
+private messaging flags.
+
+The frontend and print directory resolvers support these computed field types:
+
+- `primary_caregiver`: the family record's `primary_contact.name`, or the
+  corresponding person's name if only `primary_contact.id` is present.
+- `family_members`: an ordered array of names from `other_members`, excluding
+  the person being resolved. An ID is looked up when a member has no name.
+
+Add client-specific DataDictionaryV3 records with the desired `field_key` and
+one of these `type` values before adding them to `field_list`. These types do
+not require a source or path. The resolver uses the person's `family_id`, or
+the first `family_groups` entry when `family_id` is absent, and looks up the
+family using `client-family-index`. If no family exists, the caregiver is
+empty and family members is an empty array. The single-file print Lambda embeds
+its resolver; other independently deployed Lambda resolver copies are unchanged.
 
 ## Available Scripts
 

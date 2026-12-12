@@ -68,7 +68,7 @@ import React from 'react';
 import useSession from '../../hooks/useSession';
 import { useCookies } from 'react-cookie';
 
-import { deepCopy, titleCase, getDb, putDb, isEmpty, uuid, recordExists, dbClient, isObject, makeArray } from '../../util/AVAUtilities';
+import { deepCopy, titleCase, getDb, putDb, isEmpty, uuid, recordExists, dbClient, isObject, makeArray, validatePhone } from '../../util/AVAUtilities';
 import { getGroupAccess, addMember } from '../../util/AVAGroups';
 import { buildPersonSearchData } from '../../util/AVAPeople';
 import { makeDate } from '../../util/AVADateTime';
@@ -134,6 +134,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
   const dialogFocusRef = React.useRef(null);
   const personTypeConfirmationRef = React.useRef(null);
   const savingRef = React.useRef(false);
+  const creatingFormPlaceholdersRef = React.useRef(false);
   const [personTypeConfirmation, setPersonTypeConfirmation] = React.useState(null);
 
   const [, , removeCookie] = useCookies(['AVAuser']);
@@ -189,6 +190,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
     preauth_code_prompt: 'Enter your authorization code', // label from client_style
     preauth_code_input: '',       // user input on prompt_for_preauth_code stage
     matched_preauth_rec: null,    // PreAuthorization record found; held until account is written
+    pending_preauth_selection: null,
     // person_id of existing account found in code-mode name lookup - OR seeded directly from
     // options.preauth_person_id when the caller already knows who this is (e.g. LoginModuleV2's
     // "Register for another session" menu action or a ?redeem= deep link, both invoked only
@@ -208,6 +210,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
     pendingFormIdUserIdChoice: null,
     new_account_user_id_input: '',
     new_account_user_id_error: '',
+    creatingFormPlaceholders: false,
   });
 
   const [refreshTrigger, setRefreshTrigger] = React.useState(false);
@@ -306,10 +309,9 @@ export default ({ onClose, options = {}, new_account_form }) => {
 
       // Determine initial stage based on how QuickAdd was invoked
       // - url_parameter (?create=client_id): start with name verification to prevent duplicates
-      // - login_preauth (from LoginModuleV2's original preauth flow), menu_redeem (the "Register
-      //   for another session" menu action), and deep_link_redeem (a ?redeem= URL): identity is
-      //   already verified (TFA at login, or simply already being logged in), so skip the
-      //   name-verification stage entirely and apply the code directly
+      // - login_preauth: contact matching/confirmation was handled by LoginModuleV2
+      // - menu_redeem and deep_link_redeem: the user is already logged in
+      // These sources skip name verification and apply the code directly.
       // - otherwise: normal admin use, skip directly to account type selection
       const invokedViaUrl = options.source === 'url_parameter';
       const invokedViaLoginPreauth = ['login_preauth', 'menu_redeem', 'deep_link_redeem'].includes(options.source);
@@ -656,6 +658,14 @@ export default ({ onClose, options = {}, new_account_form }) => {
 
   const handleAccountTypeChange = async (event) => {
     const selectedType = event.target.value;
+    const preauthSelection = reactData.pending_preauth_selection
+      || (reactData.current_member_index === 0 && reactData.matched_preauth_rec
+        ? { record: reactData.matched_preauth_rec, existingPersonId: reactData.updating_existing_person_id } : null);
+    if (preauthSelection) {
+      const { record, existingPersonId } = preauthSelection;
+      await applyPreAuthResult(record, existingPersonId, selectedType);
+      return;
+    }
     const selectedConfig = reactData.new_account_prompts.find(prompt => prompt.account_type === selectedType);
 
     setReactData(prev => ({
@@ -686,40 +696,82 @@ export default ({ onClose, options = {}, new_account_form }) => {
     }
   };
 
-  /**
-   * Resolves the User ID for a brand-new form_id-delegated account (custom, uniqueness-checked;
-   * or blank -> uuid()), creates the minimal placeholder People record FormFillB needs to exist
-   * before it can render (it loads the People record for `pertains_to` and throws if missing -
-   * see FormFillB.js's initializeFromDoc), and opens FormFillB against it. SessionsV2 isn't
-   * created here - savePeopleRecord/saveSessionsV2Record already (unconditionally) create or
-   * update both tables for every member at final save, regardless of is_existing_account.
-   */
+  // Both records must exist before FormFillB writes mapped People and SessionsV2 fields.
   const confirmNewAccountFormIdUserId = async () => {
-    const { form_id } = reactData.pendingFormIdUserIdChoice || {};
-    if (!form_id) { return; }
+    const { form_id, person_id, document_id } = reactData.pendingFormIdUserIdChoice || {};
+    if (!form_id || creatingFormPlaceholdersRef.current) { return; }
 
-    const customUserId = (reactData.new_account_user_id_input || '').trim();
-    let resolvedUserId = customUserId;
-    if (customUserId) {
-      if (!(await isUserIdAvailable(customUserId))) {
-        updateReactData({ new_account_user_id_error: 'That User ID is already taken. Please try another.' }, true);
+    creatingFormPlaceholdersRef.current = true;
+    updateReactData({ creatingFormPlaceholders: true, new_account_user_id_error: '' }, true);
+    try {
+      if (person_id) {
+        updateReactData({
+          pendingFormIdUserIdChoice: null,
+          formFillDelegation: { form_id, person_id, document_id, new_account: true }
+        }, true);
         return;
       }
-    } else {
-      resolvedUserId = uuid();
+      const customUserId = (reactData.new_account_user_id_input || '').trim();
+      let resolvedUserId = customUserId;
+      if (customUserId) {
+        if (!(await isUserIdAvailable(customUserId))) {
+          updateReactData({ new_account_user_id_error: 'That User ID is already taken. Please try another.' }, true);
+          return;
+        }
+      } else {
+        resolvedUserId = uuid();
+      }
+
+      const member = { index: reactData.current_member_index };
+      const email = getInitialCreationContact(member, 'email');
+      const phone = getInitialCreationContact(member, 'phone');
+      await dbClient.transactWrite({
+        TransactItems: [
+          { Put: {
+            TableName: 'People',
+            Item: {
+              person_id: resolvedUserId,
+              client_id: reactData.client_id,
+              quickadd_incomplete: true,
+              ...(email || phone ? {
+                contact_info: {
+                  ...(email ? { email: { address: email } } : {}),
+                  ...(phone ? { cell: { number: phone } } : {})
+                }
+              } : {}),
+              ...(reactData.parsed_first_name || reactData.parsed_last_name ? {
+                name: { first: reactData.parsed_first_name || '', last: reactData.parsed_last_name || '' }
+              } : {})
+            },
+            ConditionExpression: 'attribute_not_exists(person_id)'
+          } },
+          { Put: {
+            TableName: 'SessionsV2',
+            Item: {
+              session_id: resolvedUserId,
+              client_id: reactData.client_id,
+              ...(options.require_contact_verification === true ? { require_contact_verification: true } : {})
+            },
+            ConditionExpression: 'attribute_not_exists(session_id)'
+          } },
+        ]
+      }).promise();
+
+      updateReactData({
+        pendingFormIdUserIdChoice: null,
+        new_account_user_id_input: '',
+        new_account_user_id_error: '',
+        formFillDelegation: { form_id, person_id: resolvedUserId, new_account: true },
+      }, true);
+    } catch (error) {
+      console.error('Unable to create account placeholders:', error);
+      updateReactData({
+        new_account_user_id_error: 'Unable to create the account records. Please try again or choose another User ID.'
+      }, true);
+    } finally {
+      creatingFormPlaceholdersRef.current = false;
+      updateReactData({ creatingFormPlaceholders: false }, true);
     }
-
-    await putDb({
-      TableName: 'People',
-      Item: { person_id: resolvedUserId, client_id: reactData.client_id }
-    });
-
-    updateReactData({
-      pendingFormIdUserIdChoice: null,
-      new_account_user_id_input: '',
-      new_account_user_id_error: '',
-      formFillDelegation: { form_id, person_id: resolvedUserId },
-    }, true);
   };
 
   const handleChangeAccountType = () => {
@@ -991,8 +1043,9 @@ export default ({ onClose, options = {}, new_account_form }) => {
   const validateAccountConfiguration = (accountConfig) => {
     if (!accountConfig || typeof accountConfig !== 'object' || Array.isArray(accountConfig)
       || typeof accountConfig.account_type !== 'string' || !accountConfig.account_type.trim()
-      || !Array.isArray(accountConfig.field_list)) {
-      const message = 'An account configuration must be a single object with a non-empty account_type and a field_list array.';
+      || (!Array.isArray(accountConfig.field_list)
+        && !(accountConfig.field_list === undefined && typeof accountConfig.form_id === 'string' && accountConfig.form_id.trim()))) {
+      const message = 'An account configuration must have a non-empty account_type and either a field_list array or a form_id.';
       console.error('QuickAdd account configuration error:', message);
       showAlert({ severity: 'error', title: 'Account Configuration Error', message, autoHide: false });
       return false;
@@ -1022,6 +1075,46 @@ export default ({ onClose, options = {}, new_account_form }) => {
   const isFieldRequired = (fieldName, fieldData) => {
     if (!fieldData || fieldName === '*user_id') { return false; }
     return !!(reactData.selected_account_config?.required || []).includes(fieldName);
+  };
+
+  const advanceNewAccount = async (familyMember) => {
+    const autoNextType = reactData.selected_account_config?.auto_next_account_type;
+    const alreadyCollected = new Set((reactData.family_members || []).map(m => m.account_type));
+    const nextConfig = autoNextType && !alreadyCollected.has(autoNextType)
+      ? (reactData.all_account_prompts || reactData.new_account_prompts || []).find(p => p.account_type === autoNextType) || null
+      : null;
+    const nextStage = reactData.selected_account_config?.family_role === 'none'
+      ? 'complete'
+      : nextConfig ? 'fill_fields' : 'ask_for_more';
+
+    if (reactData.selected_account_config?.on_save) {
+      setReactData(prev => ({ ...prev, on_save_callback: reactData.selected_account_config.on_save }));
+    }
+
+    if (nextConfig) {
+      setReactData(prev => ({
+        ...prev,
+        family_members: [...prev.family_members, familyMember],
+        stage: 'fill_fields',
+        selected_account_type: autoNextType,
+        selected_account_config: nextConfig,
+        field_values: {},
+        form_fields: {},
+        field_validation_errors: {},
+        loading_fields: false,
+        current_member_index: prev.current_member_index + 1,
+        parsed_first_name: '',
+        parsed_last_name: '',
+        ...(nextConfig.form_id ? { pendingFormIdUserIdChoice: { form_id: nextConfig.form_id } } : {})
+      }));
+      if (!nextConfig.form_id) { await gatherFormFields(nextConfig); }
+    } else {
+      setReactData(prev => ({
+        ...prev,
+        family_members: [...prev.family_members, familyMember],
+        stage: nextStage
+      }));
+    }
   };
 
   const saveCurrentFamilyMember = async () => {
@@ -1148,52 +1241,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
         throw error;
       }
 
-      // Determine next stage based on family_role and auto_next_account_type
-      const autoNextType = reactData.selected_account_config?.auto_next_account_type;
-      // Guard against circular auto_next_account_type (e.g. A→B→A): don't auto-advance
-      // to a type that's already been collected in this session.
-      const alreadyCollected = new Set((reactData.family_members || []).map(m => m.account_type));
-      const nextConfig = autoNextType && !alreadyCollected.has(autoNextType)
-        ? (reactData.all_account_prompts || reactData.new_account_prompts || []).find(p => p.account_type === autoNextType) || null
-        : null;
-      const nextStage = reactData.selected_account_config?.family_role === 'none'
-        ? 'complete'
-        : nextConfig
-          ? 'fill_fields'
-          : 'ask_for_more';
-
-      // if selected account config includes "on_save" key, store this.  We'll use it on exit.
-      if (reactData.selected_account_config?.on_save) {
-        setReactData(prev => ({
-          ...prev,
-          on_save_callback: reactData.selected_account_config.on_save
-        }));
-      }
-
-      if (nextConfig) {
-        // Auto-advance: skip ask_for_more and go directly to fill_fields for the next account type
-        setReactData(prev => ({
-          ...prev,
-          family_members: [...prev.family_members, familyMember],
-          stage: 'fill_fields',
-          selected_account_type: autoNextType,
-          selected_account_config: nextConfig,
-          field_values: {},
-          form_fields: {},
-          field_validation_errors: {},
-          loading_fields: false,
-          current_member_index: prev.current_member_index + 1,
-          parsed_first_name: '',
-          parsed_last_name: ''
-        }));
-        await gatherFormFields(nextConfig);
-      } else {
-        setReactData(prev => ({
-          ...prev,
-          family_members: [...prev.family_members, familyMember],
-          stage: nextStage
-        }));
-      }
+      await advanceNewAccount(familyMember);
     };
 
     const fieldValues = familyMember.field_values || {};
@@ -1240,6 +1288,16 @@ export default ({ onClose, options = {}, new_account_form }) => {
       if (emailMatch || phoneMatch) {
         const matchedExistingId = nameMatch.find(id => emailMatch?.includes(id) || phoneMatch?.includes(id));
         if (matchedExistingId) {
+        const matchedPerson = await getDb({ TableName: 'People', Key: { person_id: matchedExistingId } });
+        if (matchedPerson?.quickadd_incomplete) {
+          showAlert({
+            severity: 'warning',
+            title: 'Account Setup Incomplete',
+            message: 'This account has not finished setup. Please contact support for help.',
+            autoHide: false
+          });
+          return;
+        }
         showAlert({
           severity: 'warning',
           title: 'Account Found',
@@ -1330,9 +1388,10 @@ export default ({ onClose, options = {}, new_account_form }) => {
         verification_message: '',
         matched_account: null,
         parsed_first_name: '',
-        parsed_last_name: ''
+        parsed_last_name: '',
+        ...(autoConfig.form_id ? { pendingFormIdUserIdChoice: { form_id: autoConfig.form_id } } : {})
       }));
-      await gatherFormFields(autoConfig);
+      if (!autoConfig.form_id) { await gatherFormFields(autoConfig); }
       return;
     }
 
@@ -1390,17 +1449,26 @@ export default ({ onClose, options = {}, new_account_form }) => {
    * Apply a successful PreAuthorization record:
    * - Extracts account_type from preauth_data
    * - Seeds field_values with the remaining preauth_data keys
-   * - Skips select_account_type and transitions directly to fill_fields
+   * - Offers authorized account types when the code lists more than one
    *
    * existingPersonId (when set) is the resolved person_id for an existing-account match - passed
    * explicitly rather than read back from reactData.updating_existing_person_id, since the
    * updateReactData call that sets it (just before this is invoked) isn't guaranteed to have been
    * applied yet when this reads it.
    */
-  const applyPreAuthResult = async (preAuthRec, existingPersonId = null) => {
+  const applyPreAuthResult = async (preAuthRec, existingPersonId = null, selectedAccountType = null) => {
     const preauthData = preAuthRec.preauth_data || {};
-    const accountType = preauthData.account_type || '';
-    if (reactData.supplied_account_config && accountType !== reactData.supplied_account_config.account_type) {
+    const rawTypes = preauthData.account_type;
+    const types = Array.isArray(rawTypes) ? rawTypes : rawTypes ? [rawTypes] : [];
+    if (!types.length || types.some(type => typeof type !== 'string' || !type.trim())) {
+      showAlert({
+        severity: 'error', title: 'Authorization Error',
+        message: 'This authorization code is missing a valid account type. Please contact support.', autoHide: false
+      });
+      return;
+    }
+    const accountTypes = [...new Set(types.map(type => type.trim()))];
+    if (reactData.supplied_account_config && !accountTypes.includes(reactData.supplied_account_config.account_type)) {
       showAlert({
         severity: 'error',
         title: 'Authorization Error',
@@ -1411,6 +1479,35 @@ export default ({ onClose, options = {}, new_account_form }) => {
     }
     // Search unfiltered prompts so admin-restricted types still work
     const allPrompts = reactData.all_account_prompts || reactData.new_account_prompts || [];
+    const unavailableType = accountTypes.find(type => !allPrompts.some(p => p.account_type === type));
+    if (unavailableType) {
+      showAlert({
+        severity: 'error', title: 'Authorization Error',
+        message: `This authorization code specifies account type "${unavailableType}", which is not available for this client. Please contact support.`,
+        autoHide: false
+      });
+      return;
+    }
+    const accountType = selectedAccountType || reactData.supplied_account_config?.account_type
+      || (accountTypes.length === 1 ? accountTypes[0] : null);
+    if (!accountType) {
+      updateReactData({
+        new_account_prompts: accountTypes.map(type => allPrompts.find(p => p.account_type === type)),
+        selected_account_type: '',
+        selected_account_config: null,
+        pending_preauth_selection: { record: preAuthRec, existingPersonId },
+        stage: 'select_account_type',
+        alert: false
+      }, true);
+      return;
+    }
+    if (!accountTypes.includes(accountType)) {
+      showAlert({
+        severity: 'error', title: 'Authorization Error',
+        message: 'This account type is not allowed by the authorization code.', autoHide: false
+      });
+      return;
+    }
     const selectedConfig = allPrompts.find(p => p.account_type === accountType) || null;
 
     // Fatal: account_type is required for the create-account flow
@@ -1438,16 +1535,35 @@ export default ({ onClose, options = {}, new_account_form }) => {
       loading_fields: false,
       stage: 'fill_fields',
       matched_preauth_rec: preAuthRec,
+      pending_preauth_selection: null,
+      ...(selectedConfig.form_id && !existingPersonId
+        ? { pendingFormIdUserIdChoice: { form_id: selectedConfig.form_id } } : {}),
       alert: false,
       ...(seedValues.first_name ? { parsed_first_name: seedValues.first_name } : {}),
       ...(seedValues.last_name  ? { parsed_last_name:  seedValues.last_name  } : {}),
     }, true);
 
-    // account_config.form_id is an opt-in per-account_type switch to delegate field-gathering to
-    // FormFillB instead of QuickAdd's own field_list rendering (see migration-converter todo).
-    // Scoped here to the existing-account (pre-auth-matched) path only: a real person_id already
-    // exists, so FormFillB needs no placeholder-account/session bootstrapping to run.
+    if (selectedConfig.form_id && !existingPersonId) {
+      return;
+    }
+
     if (selectedConfig.form_id && existingPersonId) {
+      try {
+        await dbClient.update({
+          TableName: 'SessionsV2',
+          Key: { session_id: existingPersonId },
+          UpdateExpression: 'SET #client = if_not_exists(#client, :client)',
+          ExpressionAttributeNames: { '#client': 'client_id' },
+          ExpressionAttributeValues: { ':client': reactData.client_id }
+        }).promise();
+      } catch (error) {
+        console.error('Unable to prepare session for account form:', error);
+        showAlert({
+          severity: 'error', title: 'Unable to open account form',
+          message: 'AVA could not prepare the account session. Please try again.', autoHide: false
+        });
+        return;
+      }
       updateReactData({
         formFillDelegation: {
           form_id: selectedConfig.form_id,
@@ -1468,10 +1584,22 @@ export default ({ onClose, options = {}, new_account_form }) => {
    * selections, exactly as it already does for QuickAdd's own field-rendered existing-account
    * updates.
    */
-  const handleFormFillDelegationClose = (ignore_me, statusObj) => {
-    const aborted = !statusObj || statusObj.document_status === 'aborted';
-    if (aborted) {
-      updateReactData({ formFillDelegation: null }, true);
+  const handleFormFillDelegationClose = async (ignore_me, statusObj) => {
+    if (!statusObj || statusObj.document_status !== 'complete') {
+      const delegation = reactData.formFillDelegation;
+      updateReactData({
+        formFillDelegation: null,
+        ...(delegation?.new_account ? {
+          pendingFormIdUserIdChoice: {
+            form_id: delegation.form_id,
+            person_id: delegation.person_id,
+            ...(statusObj?.document_status === 'work_in_process' && statusObj.document_id
+              ? { document_id: statusObj.document_id }
+              : delegation.document_id ? { document_id: delegation.document_id } : {})
+          },
+          new_account_user_id_input: delegation.person_id
+        } : {})
+      }, true);
       return;
     }
 
@@ -1480,14 +1608,20 @@ export default ({ onClose, options = {}, new_account_form }) => {
       account_type: reactData.selected_account_type,
       account_config: reactData.selected_account_config,
       form_fields: {},
-      field_values: {},
+      field_values: reactData.formFillDelegation?.new_account ? {
+        first_name: statusObj.recWritten?.name?.first || reactData.parsed_first_name || '',
+        last_name: statusObj.recWritten?.name?.last || reactData.parsed_last_name || ''
+      } : {},
       preauth_extra_fields: (() => {
         if (!reactData.matched_preauth_rec || reactData.current_member_index !== 0) { return {}; }
         const preauthData = reactData.matched_preauth_rec.preauth_data || {};
-        const reservedKeys = new Set(['account_type', 'first_name', 'last_name', 'groups']);
+        const reservedKeys = new Set(['account_type', 'first_name', 'last_name', 'groups', 'person_id', 'client_id', 'quickadd_incomplete']);
+        const formAnswers = statusObj.recWritten?.field_values || {};
         const extra = {};
         Object.entries(preauthData).forEach(([key, value]) => {
-          if (!reservedKeys.has(key)) { extra[key] = value; }
+          if (!reservedKeys.has(key) && !Object.prototype.hasOwnProperty.call(formAnswers, key)) {
+            extra[key] = value;
+          }
         });
         if (preauthData.groups !== undefined) { extra._preauth_groups = preauthData.groups; }
         return extra;
@@ -1496,14 +1630,21 @@ export default ({ onClose, options = {}, new_account_form }) => {
       proposed_user_id: reactData.formFillDelegation?.person_id,
       is_existing_account: true,
       used_form_fill: true,
+      new_form_account: !!reactData.formFillDelegation?.new_account,
+      form_document_id: statusObj.document_id || null,
       timestamp: new Date().toISOString()
     };
 
-    updateReactData({
-      formFillDelegation: null,
-      family_members: [...reactData.family_members, familyMember],
-      stage: 'complete'
-    }, true);
+    if (familyMember.new_form_account) {
+      updateReactData({ formFillDelegation: null }, true);
+      await advanceNewAccount(familyMember);
+    } else {
+      updateReactData({
+        formFillDelegation: null,
+        family_members: [...reactData.family_members, familyMember],
+        stage: 'complete'
+      }, true);
+    }
   };
 
   /**
@@ -1516,6 +1657,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
         .update({
           TableName: 'PreAuthorization',
           Key: { client_id: reactData.client_id, preauth_key: preAuthRec.preauth_key },
+          ConditionExpression: 'attribute_exists(preauth_key)',
           UpdateExpression:
             'SET used_by = list_append(if_not_exists(used_by, :empty), :newEntry), ' +
             'used_at = if_not_exists(used_at, :now)',
@@ -1567,6 +1709,9 @@ export default ({ onClose, options = {}, new_account_form }) => {
           Key: { person_id: trimmedInput },
           TableName: 'People'
         });
+        if (directPerson && directPerson.client_id === client_id && directPerson.quickadd_incomplete) {
+          return { result: 'incomplete' };
+        }
         if (directPerson && directPerson.client_id === client_id && !directPerson.inactive_account) {
           return { result: 'match', person_id: directPerson.person_id, personRec: directPerson, lookupString: trimmedInput, lookupType: 'user_id' };
         }
@@ -1579,6 +1724,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
 
     let existingPerson = null;
     let inactivePersonFoundForClient = false;
+    let incompletePersonFoundForClient = false;
     let gotPerson = await dbClient
       .query({
         KeyConditionExpression: 'identifier = :i',
@@ -1605,6 +1751,11 @@ export default ({ onClose, options = {}, new_account_form }) => {
           continue;
         }
 
+        if (personRec.quickadd_incomplete) {
+          incompletePersonFoundForClient = true;
+          continue;
+        }
+
         if (personRec.inactive_account) {
           inactivePersonFoundForClient = true;
           continue;
@@ -1616,6 +1767,9 @@ export default ({ onClose, options = {}, new_account_form }) => {
     }
 
     if (!existingPerson) {
+      if (incompletePersonFoundForClient) {
+        return { result: 'incomplete' };
+      }
       if (inactivePersonFoundForClient) {
         return { result: 'invalid', error_field: 0, reason: `We found an inactive account for ${IDString}, but nothing current.`, lookupString, lookupType };
       }
@@ -1649,6 +1803,14 @@ export default ({ onClose, options = {}, new_account_form }) => {
     }));
 
     switch (validation.result) {
+      case 'incomplete':
+        showAlert({
+          severity: 'warning',
+          title: 'Account Setup Incomplete',
+          message: 'This account has not finished setup. Please contact support for help.',
+          autoHide: false
+        });
+        break;
       case 'match':
         if (reactData.require_pre_auth && (reactData.preauth_match_on === 'code' || reactData.preauth_match_on === 'code_strict')) {
           // Code mode: existing account found — capture person_id, then prompt or auto-submit
@@ -2034,6 +2196,23 @@ export default ({ onClose, options = {}, new_account_form }) => {
 
     if (effectivePersonId) {
       // ── Existing-account path ────────────────────────────────────────────
+      const existingPeopleRec = await getDb({
+        Key: { person_id: effectivePersonId },
+        TableName: 'People'
+      });
+      if (!existingPeopleRec || existingPeopleRec.quickadd_incomplete) {
+        if (isSilentDeepLinkRedeem) {
+          onClose([], null);
+          return;
+        }
+        showAlert({
+          severity: 'warning',
+          title: 'Account Setup Incomplete',
+          message: 'This account has not finished setup. Please contact support for help.',
+          autoHide: false
+        });
+        return;
+      }
       if (usedBy.includes(effectivePersonId)) {
         if (isMenuRedeem) {
           showAlert({ severity: 'info', title: 'Already Registered', message: 'You\'ve already registered with that code.', autoHide: true });
@@ -2058,11 +2237,6 @@ export default ({ onClose, options = {}, new_account_form }) => {
         }, 1000);
         return;
       }
-      // Fetch existing People record so gatherFormFields can pre-fill the form
-      const existingPeopleRec = await getDb({
-        Key: { person_id: effectivePersonId },
-        TableName: 'People'
-      });
       // Store existing account info before applying the preauth form config
       updateReactData({
         updating_existing_person_id: effectivePersonId,
@@ -2120,7 +2294,15 @@ export default ({ onClose, options = {}, new_account_form }) => {
         field_validation_errors: {}, // Clear validation errors when going back to edit
         loading_fields: false,
         current_member_index: lastMember.index, // Restore original index
-        stage: 'fill_fields'
+        stage: 'fill_fields',
+        ...(lastMember.used_form_fill ? {
+          formFillDelegation: {
+            form_id: lastMember.account_config.form_id,
+            person_id: lastMember.proposed_user_id,
+            document_id: lastMember.form_document_id,
+            new_account: lastMember.new_form_account
+          }
+        } : {})
       }));
     }
   };
@@ -2182,20 +2364,93 @@ export default ({ onClose, options = {}, new_account_form }) => {
         sessionRecord.requirePassword = true;
         sessionRecord.forceSetPassword = false;
       }
+      if (options.require_contact_verification === true && (!member.is_existing_account || member.new_form_account)) {
+        sessionRecord.require_contact_verification = true;
+      }
 
       console.log('Saving SessionsV2 record:', sessionRecord);
 
-      // Save to SessionsV2 table
-      await putDb({
-        TableName: 'SessionsV2',
-        Item: sessionRecord
-      });
+      if (member.used_form_fill) {
+        // Fill in account defaults without overwriting fields FormFillB already saved.
+        const names = {};
+        const values = {};
+        const assignments = Object.entries(sessionRecord)
+          .filter(([key]) => key !== 'session_id')
+          .map(([key, value], index) => {
+            names[`#field${index}`] = key;
+            values[`:value${index}`] = value;
+            return key === 'require_contact_verification'
+              ? `#field${index} = :value${index}`
+              : `#field${index} = if_not_exists(#field${index}, :value${index})`;
+          });
+        await dbClient.update({
+          TableName: 'SessionsV2',
+          Key: { session_id: member.proposed_user_id },
+          ConditionExpression: 'attribute_exists(session_id)',
+          UpdateExpression: `SET ${assignments.join(', ')}`,
+          ExpressionAttributeNames: names,
+          ExpressionAttributeValues: values
+        }).promise();
+      } else {
+        await putDb({
+          TableName: 'SessionsV2',
+          Item: sessionRecord
+        });
+      }
 
       return true;
     } catch (error) {
       console.error('Error saving SessionsV2 record for member:', member, error);
       throw error;
     }
+  };
+
+  const writePeopleAccountIdentifiers = async (peopleRecord) => {
+    const identifiers = [
+      { field: peopleRecord.contact_info?.cell?.number?.slice(-10), type: 'phone_number' },
+      { field: peopleRecord.contact_info?.landline?.number?.slice(-10), type: 'phone_number' },
+      { field: peopleRecord.contact_info?.work?.number?.slice(-10), type: 'phone_number' },
+      { field: peopleRecord.contact_info?.alternate?.number?.slice(-10), type: 'phone_number' },
+      { field: peopleRecord.contact_info?.email?.address?.toLowerCase(), type: 'eMail' },
+      { field: peopleRecord.contact_info?.alt_email?.address?.toLowerCase(), type: 'eMail' },
+      { field: peopleRecord.name?.first && peopleRecord.name?.last
+        ? `${peopleRecord.name.first} ${peopleRecord.name.last} ${peopleRecord.client_id}`.toLowerCase()
+        : null, type: 'name' }
+    ];
+    const unique = new Map(identifiers.filter(item => !isEmpty(item.field)).map(item => [item.field, item]));
+    const putRequests = [...unique.values()].map(accountField => ({
+      PutRequest: {
+        Item: {
+          person_id: peopleRecord.person_id,
+          identifier: accountField.field,
+          account_type: accountField.type
+        }
+      }
+    }));
+    if (putRequests.length) {
+      const result = await dbClient.batchWrite({ RequestItems: { PeopleAccounts: putRequests } }).promise();
+      if (result?.UnprocessedItems?.PeopleAccounts?.length) {
+        throw new Error('Unable to register all account identifiers');
+      }
+    }
+  };
+
+  const getPreferredCommunication = async (email, cell) => {
+    let clientPreference = 'email';
+    if (reactData.client_id) {
+      const clientStyleRec = await dbClient.get({
+        Key: { client_id: reactData.client_id, custom_key: 'client_style' },
+        TableName: 'Customizations'
+      }).promise();
+      clientPreference = clientStyleRec?.Item?.customization_value?.preferred_communication || 'email';
+    }
+    let preferred = 'AVA';
+    if (clientPreference === 'sms' || clientPreference === 'text') {
+      preferred = cell ? 'sms' : email ? 'email' : 'AVA';
+    } else {
+      preferred = email ? 'email' : cell ? 'sms' : 'AVA';
+    }
+    return { preferred_method: preferred, preferred_methods: [preferred] };
   };
 
   /**
@@ -2205,6 +2460,13 @@ export default ({ onClose, options = {}, new_account_form }) => {
    * @param {Object} member - Family member object with proposed_user_id and field_values
    * @returns {Promise<boolean>} - Success status
    */
+  const getInitialCreationContact = (member, type) => {
+    if (member.index !== 0 || options.contact_type !== type) return '';
+    const value = String(options.contact_value || '').trim();
+    if (!value) return '';
+    return type === 'phone' ? validatePhone(value).dial : value;
+  };
+
   const savePeopleRecord = async (member) => {
     try {
       const configuredPersonType = getConfiguredPersonType(member.account_config);
@@ -2226,21 +2488,24 @@ export default ({ onClose, options = {}, new_account_form }) => {
 
         const existingRecord = await getDb({
           Key: { person_id: member.proposed_user_id },
-          TableName: 'People'
+          TableName: 'People',
+          ...(member.used_form_fill ? { ConsistentRead: true } : {})
         });
         if (!existingRecord) {
           throw new Error(`People record not found for ${member.proposed_user_id}`);
         }
-        const personType = await resolvePersonType(
-          member.account_config,
-          existingRecord.person_type,
-          (currentType, nextType) => confirmPersonTypeChange(
-            existingRecord.display_name || `${existingRecord.name?.first || ''} ${existingRecord.name?.last || ''}`.trim() || existingRecord.person_id,
-            currentType,
-            nextType,
-            existingRecord.inactive_account
-          )
-        );
+        const personType = member.new_form_account
+          ? configuredPersonType
+          : await resolvePersonType(
+            member.account_config,
+            existingRecord.person_type,
+            (currentType, nextType) => confirmPersonTypeChange(
+              existingRecord.display_name || `${existingRecord.name?.first || ''} ${existingRecord.name?.last || ''}`.trim() || existingRecord.person_id,
+              currentType,
+              nextType,
+              existingRecord.inactive_account
+            )
+          );
 
         // Apply form field values via saveAs paths
         const fv = member.field_values || {};
@@ -2309,12 +2574,68 @@ export default ({ onClose, options = {}, new_account_form }) => {
 
         existingRecord.person_type = personType;
         existingRecord.last_update = new Date().toISOString();
+        if (member.new_form_account) {
+          if (!existingRecord.quickadd_incomplete) {
+            throw new Error('The new account placeholder is no longer available');
+          }
+          existingRecord.account_type = member.account_type;
+          existingRecord.created_on = existingRecord.created_on || existingRecord.last_update;
+          existingRecord.groups = [...new Set(['__TOP__', 'ALL', ...(existingRecord.groups || [])])];
+          const email = existingRecord.contact_info?.email?.address || existingRecord.messaging?.email || getInitialCreationContact(member, 'email');
+          const cell = existingRecord.contact_info?.cell?.number || existingRecord.messaging?.sms || getInitialCreationContact(member, 'phone');
+          if (email || cell) {
+            existingRecord.contact_info = existingRecord.contact_info || {};
+            existingRecord.messaging = existingRecord.messaging || {};
+            if (email) {
+              existingRecord.contact_info.email = existingRecord.contact_info.email || { address: email };
+              existingRecord.messaging.email = existingRecord.messaging.email || email;
+            }
+            if (cell) {
+              existingRecord.contact_info.cell = existingRecord.contact_info.cell || { number: cell };
+              existingRecord.messaging.sms = existingRecord.messaging.sms || cell;
+            }
+          }
+          if (!existingRecord.preferred_method || !existingRecord.preferred_methods) {
+            const preferences = await getPreferredCommunication(email, cell);
+            existingRecord.preferred_method = existingRecord.preferred_method || preferences.preferred_method;
+            existingRecord.preferred_methods = existingRecord.preferred_methods || preferences.preferred_methods;
+          }
+          if (member.account_config?.checkout_default) {
+            existingRecord.checkout_default = member.account_config.checkout_default;
+            existingRecord.checkout_status = existingRecord.checkout_status || member.account_config.checkout_default;
+          }
+          if (reactData.family_id) {
+            existingRecord.family_groups = [reactData.family_id];
+            existingRecord.family_id = reactData.family_id;
+          }
+          existingRecord.search_data = await buildPersonSearchData({
+            personRec: existingRecord, client_id: reactData.client_id
+          });
+        }
         console.log('Updating existing People record:', existingRecord);
-        await putDb({ TableName: 'People', Item: existingRecord });
+        if (member.new_form_account) {
+          await dbClient.put({
+            TableName: 'People',
+            Item: existingRecord,
+            ConditionExpression: '#pending = :pending',
+            ExpressionAttributeNames: { '#pending': 'quickadd_incomplete' },
+            ExpressionAttributeValues: { ':pending': true }
+          }).promise();
+        } else {
+          await putDb({ TableName: 'People', Item: existingRecord });
+        }
 
         if (groupsToGrant.length > 0) {
-          await addMember(existingRecord.person_id, reactData.client_id, groupsToGrant)
-            .catch(err => console.error('addMember error during QuickAdd update:', err));
+          if (member.new_form_account) {
+            await addMember(existingRecord.person_id, reactData.client_id, groupsToGrant, { allowParent: true });
+          } else {
+            await addMember(existingRecord.person_id, reactData.client_id, groupsToGrant)
+              .catch(err => console.error('addMember error during QuickAdd update:', err));
+          }
+        }
+
+        if (member.new_form_account) {
+          await writePeopleAccountIdentifiers(existingRecord);
         }
 
         return true;
@@ -2360,8 +2681,8 @@ export default ({ onClose, options = {}, new_account_form }) => {
       const groups = [...new Set(["__TOP__", "ALL", ...defaultGroups, ...selectedGroups, ...preauthGroups])];
 
       // Extract contact info for preferred methods
-      const email = fieldValues.email || fieldValues.eMail || fieldValues['e-Mail'] || fieldValues.email_address || fieldValues['email address'] || '';
-      const phone = fieldValues.phone || fieldValues.phone_number || fieldValues['phone number'] || '';
+      const email = fieldValues.email || fieldValues.eMail || fieldValues['e-Mail'] || fieldValues.email_address || fieldValues['email address'] || getInitialCreationContact(member, 'email');
+      const phone = fieldValues.phone || fieldValues.phone_number || fieldValues['phone number'] || getInitialCreationContact(member, 'phone');
       const cell = fieldValues.cell || fieldValues.cell_phone || fieldValues['cell phone'] || phone;
 
       // Convert phone numbers to storage format (+12223334444)
@@ -2381,44 +2702,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
 
       const cellForStorage = convertPhoneToStorageFormat(cell);
 
-      // Determine preferred messaging method
-      let preferred_methods = ['AVA'];
-      let preferred_method = 'AVA';
-
-      let client_preference = 'email';
-      if (reactData.client_id) {
-        const clientStyleRec = await dbClient
-          .get({
-            Key: { client_id: reactData.client_id, custom_key: 'client_style' },
-            TableName: 'Customizations'
-          })
-          .promise()
-          .catch(() => null);
-        if (clientStyleRec?.Item?.customization_value?.preferred_communication) {
-          client_preference = clientStyleRec.Item.customization_value.preferred_communication;
-        }
-      }
-
-      if (client_preference === 'sms' || client_preference === 'text') {
-        if (cellForStorage) {
-          preferred_methods = ['sms'];
-          preferred_method = 'sms';
-        }
-        else if (email) {
-          preferred_methods = ['email'];
-          preferred_method = 'email';
-        }
-      }
-      else {
-        if (email) {
-          preferred_methods = ['email'];
-          preferred_method = 'email';
-        }
-        else if (cellForStorage) {
-          preferred_methods = ['sms'];
-          preferred_method = 'sms';
-        }
-      }
+      const { preferred_method, preferred_methods } = await getPreferredCommunication(email, cellForStorage);
 
       // Build contact_info object
       const contact_info = {};
@@ -2573,55 +2857,8 @@ export default ({ onClose, options = {}, new_account_form }) => {
           .catch(err => console.error('addMember error during QuickAdd:', err));
       }
 
-      // update the cross-reference table PeopleAccounts
-      // Note here...  we are intentionally NOT removing old records from PeopleAccounts because we want to preserve the history of all accounts that have ever been associated with this person_id
-      // This means that a mis-spelled email, phone number, or name will still be a valid cross reference.
-
-      // Add new records for all phone numbers and email addresses
-      const phoneFields = [
-        { field: peopleRecord.contact_info?.cell?.number?.slice(-10), type: 'phone_number' },
-        { field: peopleRecord.contact_info?.landline?.number?.slice(-10), type: 'phone_number' },
-        { field: peopleRecord.contact_info?.work?.number?.slice(-10), type: 'phone_number' },
-        { field: peopleRecord.contact_info?.alternate?.number?.slice(-10), type: 'phone_number' }
-      ];
-
-      const emailFields = [
-        { field: peopleRecord.contact_info?.email?.address?.toLowerCase(), type: 'eMail' },
-        { field: peopleRecord.contact_info?.alt_email?.address?.toLowerCase(), type: 'eMail' }
-      ];
-
-      const nameFields = [
-        { field: (`${peopleRecord.name?.first} ${peopleRecord.name?.last} ${peopleRecord.client_id}`).toLowerCase(), type: 'name' },
-      ];
-
-      const allFields = [...phoneFields, ...emailFields, ...nameFields];
-
-      // Build batch write items for non-empty fields
-      const putRequests = allFields
-        .filter(accountField => !isEmpty(accountField.field))
-        .map(accountField => ({
-          PutRequest: {
-            Item: {
-              person_id: peopleRecord.person_id,
-              identifier: accountField.field,
-              account_type: accountField.type
-            }
-          }
-        }));
-
-      // Write all records in a single batch operation
-      if (putRequests.length > 0) {
-        await dbClient
-          .batchWrite({
-            RequestItems: {
-              'PeopleAccounts': putRequests
-            }
-          })
-          .promise()
-          .catch(error => {
-            console.log(`caught error batch writing to PeopleAccounts; error is:`, error);
-          });
-      }
+      // Keep older identifiers so historical account lookups continue to work.
+      await writePeopleAccountIdentifiers(peopleRecord);
       return true;
     } catch (error) {
       console.error('Error saving People record for member:', member, error);
@@ -3491,11 +3728,16 @@ export default ({ onClose, options = {}, new_account_form }) => {
             </Typography>
             <TextField
               fullWidth
+              id="new-account-user-id"
               label="User ID (optional)"
               value={reactData.new_account_user_id_input}
+              disabled={reactData.creatingFormPlaceholders || !!reactData.pendingFormIdUserIdChoice.person_id}
               error={!!reactData.new_account_user_id_error}
               helperText={reactData.new_account_user_id_error}
-              onChange={(e) => updateReactData({ new_account_user_id_input: e.target.value, new_account_user_id_error: '' })}
+              onChange={(e) => {
+                const value = e.target.value;
+                setReactData(prev => ({ ...prev, new_account_user_id_input: value, new_account_user_id_error: '' }));
+              }}
               variant='outlined'
               size='small'
             />
@@ -3503,13 +3745,18 @@ export default ({ onClose, options = {}, new_account_form }) => {
               <Button
                 className={AVAClass.AVAButton}
                 style={{ backgroundColor: 'red', color: 'white' }}
+                disabled={reactData.creatingFormPlaceholders}
                 onClick={() => {
                   updateReactData({
                     pendingFormIdUserIdChoice: null,
                     new_account_user_id_input: '',
                     new_account_user_id_error: '',
                   }, false);
-                  handleChangeAccountType();
+                  if (reactData.matched_preauth_rec) {
+                    proceedWithExit();
+                  } else {
+                    handleChangeAccountType();
+                  }
                 }}
               >
                 Back
@@ -3517,6 +3764,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
               <Button
                 className={AVAClass.AVAButton}
                 style={{ backgroundColor: 'green', color: 'white' }}
+                disabled={reactData.creatingFormPlaceholders}
                 onClick={confirmNewAccountFormIdUserId}
               >
                 Continue
@@ -4062,7 +4310,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
           <Box style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
             {/* Exit button - only show when an account type is selected */}
             {/* In preauth flow, exit is game-over; otherwise return to account type selection */}
-            {reactData.selected_account_type && (
+            {reactData.selected_account_type && !reactData.pendingFormIdUserIdChoice && (
               <Button
                 className={AVAClass.AVAButton}
                 style={{
@@ -4088,7 +4336,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
                 color: 'white'
               }}
               size='small'
-              disabled={reactData.loading_fields}
+              disabled={reactData.loading_fields || reactData.creatingFormPlaceholders}
               onClick={async () => {
                 // Check if this is an exit action (no account type selected or no form fields)
                 const isExitAction = !reactData.selected_account_type || Object.keys(reactData.form_fields).length === 0;
@@ -4296,6 +4544,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
 
                   // Save People and SessionsV2 records for each family member
                   const savedMembers = [];
+                  const savedMemberIds = new Set();
                   const failedMembers = [];
 
                   for (const member of membersWithUserIds) {
@@ -4309,7 +4558,19 @@ export default ({ onClose, options = {}, new_account_form }) => {
                       // Then save SessionsV2 record
                       await saveSessionsV2Record(member);
 
+                      if (member.new_form_account) {
+                        await dbClient.update({
+                          TableName: 'People',
+                          Key: { person_id: member.proposed_user_id },
+                          UpdateExpression: 'REMOVE #pending',
+                          ConditionExpression: '#pending = :pending',
+                          ExpressionAttributeNames: { '#pending': 'quickadd_incomplete' },
+                          ExpressionAttributeValues: { ':pending': true }
+                        }).promise();
+                      }
+
                       savedMembers.push(getFamilyMemberName(member));
+                      savedMemberIds.add(member.proposed_user_id);
                     } catch (error) {
                       console.error('Failed to save member:', member, error);
                       failedMembers.push(`${getFamilyMemberName(member)}: ${error.message}`);
@@ -4338,7 +4599,7 @@ export default ({ onClose, options = {}, new_account_form }) => {
                   }
 
                   // Record pre-authorization use for both new-account and existing-account preauth paths
-                  if (reactData.matched_preauth_rec && membersWithUserIds.length > 0) {
+                  if (reactData.matched_preauth_rec && savedMemberIds.has(membersWithUserIds[0]?.proposed_user_id)) {
                     await recordPreAuthUse(reactData.matched_preauth_rec, membersWithUserIds[0].proposed_user_id);
                   }
 
@@ -4563,6 +4824,20 @@ export default ({ onClose, options = {}, new_account_form }) => {
           form_id: reactData.formFillDelegation.form_id,
           person_id: reactData.formFillDelegation.person_id,
           client_id: reactData.client_id,
+          consistentAccountReads: true,
+          ...(reactData.formFillDelegation.document_id ? {
+            document_id: reactData.formFillDelegation.document_id,
+            mode: 'update'
+          } : {}),
+          ...(reactData.formFillDelegation.new_account && reactData.current_member_index === 0 && reactData.matched_preauth_rec ? {
+            initialFieldValues: {
+              ...reactData.field_values,
+              ...(reactData.parsed_first_name ? { first_name: reactData.parsed_first_name } : {}),
+              ...(reactData.parsed_last_name ? { last_name: reactData.parsed_last_name } : {}),
+              ...(reactData.parsed_email && !reactData.field_values.email ? { email: reactData.parsed_email } : {}),
+              ...(reactData.parsed_phone && !reactData.field_values.phone ? { phone: reactData.parsed_phone } : {})
+            }
+          } : {}),
         }}
         onClose={handleFormFillDelegationClose}
       />

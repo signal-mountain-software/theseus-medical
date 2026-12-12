@@ -9,7 +9,7 @@ jest.mock('./AVAUtilities', () => ({
 jest.mock('./AVAPeople', () => ({ getPerson: jest.fn(), getSession: jest.fn() }));
 jest.mock('./AVADateTime', () => ({ makeDate: () => ({ numeric: 20261103 }) }));
 
-let dbClient, getGroupAccessibleGroups;
+let dbClient, getGroupAccessibleGroups, getGroupAccess, getGroupHierarchy, getGroup;
 
 // All belongs_to '__TOP__' unless noted. AllStaff is Nursing's parent.
 const groups = [
@@ -26,10 +26,42 @@ const groups = [
 beforeEach(() => {
   jest.resetModules();
   ({ dbClient } = require('./AVAUtilities'));
-  ({ getGroupAccessibleGroups } = require('./AVAGroups'));
+  ({ getGroupAccessibleGroups, getGroupAccess, getGroupHierarchy, getGroup } = require('./AVAGroups'));
   dbClient.query.mockImplementation(params => ({
     promise: async () => ({ Items: params.TableName === 'Groups' ? groups : [] }),
   }));
+});
+
+it('uses all supplied group records for access without querying Groups again', async () => {
+  const [accessible, rejected] = await getGroupAccess('client', 'person', {
+    personRec: { account_class: 'local', groups: ['Nursing'] },
+    groupRecords: groups
+  });
+  expect(accessible.Admin.is_accessible).toBe(true);
+  expect(accessible.FrontDesk.is_accessible).toBe(true);
+  expect(rejected.ITStaff.is_accessible).toBe(false);
+  expect(dbClient.query).not.toHaveBeenCalledWith(expect.objectContaining({ TableName: 'Groups' }));
+  expect(dbClient.query).toHaveBeenCalledWith(expect.objectContaining({ TableName: 'PeopleGroups' }));
+});
+
+it('builds a hierarchy from supplied groups of all types without mutating or querying them', async () => {
+  const supplied = [
+    { group_id: 'parent', name: 'Parent', group_type: 'parent', belongs_to: '__TOP__' },
+    { group_id: 'child', name: 'Child', group_type: 'private', belongs_to: 'parent' },
+    { group_id: 'leaf', name: 'Leaf', group_type: 'public', belongs_to: 'child' }
+  ];
+  const snapshot = JSON.parse(JSON.stringify(supplied));
+  const result = await getGroupHierarchy('client', { sort: true, groupRecords: supplied, includeAll: true });
+  expect(result.hierarchy).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: 'parent', level: 1 }),
+    expect.objectContaining({ id: 'child', belongs_to: 'parent', level: 2 }),
+    expect.objectContaining({ id: 'leaf', belongs_to: 'child', level: 3 })
+  ]));
+  expect(supplied).toEqual(snapshot);
+  expect(dbClient.query).not.toHaveBeenCalled();
+  dbClient.get.mockReturnValue({ promise: async () => ({ Item: { group_id: 'parent', name: 'Database name' } }) });
+  expect(await getGroup('parent', 'client')).toEqual({ group_id: 'parent', name: 'Database name' });
+  expect(dbClient.get).toHaveBeenCalledTimes(1);
 });
 
 it('finds groups granted directly and inherited from a parent, excluding public/open groups', async () => {

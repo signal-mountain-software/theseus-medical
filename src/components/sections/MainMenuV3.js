@@ -33,6 +33,8 @@ import useSession from '../../hooks/useSession';
 import SwitchPatientDialog from '../dialogs/SwitchPatientDialog';
 import PeopleMaintenance from '../dialogs/PeopleMaintenance';
 import MenuFunctionFields, { parseMenuFunctionCall } from '../dialogs/MenuFunctionFields';
+import MenuActivityField, { validateMenuActivity } from '../dialogs/MenuActivityField';
+import AdminMenuItemFields, { validateAdminMenuAction } from '../dialogs/AdminMenuItemFields';
 
 import Box from '@material-ui/core/Box';
 import Avatar from '@material-ui/core/Avatar';
@@ -97,6 +99,7 @@ import QuickSearch from './QuickSearch';
 import { stringToColor, s3 } from '../../util/AVAUtilities';
 import FormManagement from '../dialogs/FormManagement';
 import FormBuilder from '../dialogs/FormBuilder';
+import AccountAuthorizationManager from '../dialogs/AccountAuthorizationManager';
 import FormFillB from '../forms/FormFillB';
 import ClientMaintenance from '../dialogs/ClientMaintenance';
 import MessageForm from '../forms/MessageForm';
@@ -260,8 +263,10 @@ export default ({ start_at }) => {
     addMenuDialogLevel: null,
     addMenuDialogParent: null,
     addMenuDialogType: null,
+    addMenuDialogActivity: '',
     addMenuDialogFunctionTarget: '',
     addMenuDialogFunctionParamsText: '{}',
+    addMenuDialogAdminAction: '',
     addMenuDialogLinkSource: 'url',
     addMenuDialogTitle: '',
     addMenuDialogUrl: '',
@@ -297,6 +302,8 @@ export default ({ start_at }) => {
     editDescriptionUrl: '',
     editDescriptionHasUrl: false,
     editDescriptionActivity: false,
+    editDescriptionActivityCode: '',
+    editDescriptionSaving: false,
     editDescriptionCallExists: false,
     editDescriptionCall: null,
     editDescriptionFunctionTarget: '',
@@ -534,6 +541,8 @@ export default ({ start_at }) => {
   }, [cookies, forcePolicyLogout, getEffectivePolicy, oneHour, oneMinute, state.session]);
 
   const addMenuUploadInputRef = React.useRef(null);
+  const addMenuActivityValidationRef = React.useRef(false);
+  const editMenuActivitySavingRef = React.useRef(false);
   const tileContainerRef = React.useRef(null);
   const prevMenuDepthRef = React.useRef(0);
   const deferredStartAtRef = React.useRef(null);
@@ -2567,9 +2576,24 @@ export default ({ start_at }) => {
   };
 
   const handleSaveDescription = async () => {
+    if (editMenuActivitySavingRef.current) { return; }
     const { editDescriptionMenuId, editDescriptionShort, editDescriptionLong, editDescriptionShorthand, editDescriptionAvailableTo, editDescriptionColor, editDescriptionItemType, editDescriptionTargets, editDescriptionHasUrl, editDescriptionUrl } = reactData;
     const canEditFunction = state.user?.account_class === 'master'
       && editDescriptionItemType === 'function' && !reactData.editDescriptionActivity;
+    const activityChanged = state.user?.account_class === 'master' && reactData.editDescriptionActivity
+      && reactData.editDescriptionActivityCode !== reactData.editDescriptionActivity;
+    if (activityChanged) {
+      editMenuActivitySavingRef.current = true;
+      updateReactData({ editDescriptionSaving: true }, true);
+      try {
+        await validateMenuActivity(state.session.client_id, reactData.editDescriptionActivityCode);
+      } catch (error) {
+        cl({ 'Error validating menu Activity': error });
+        editMenuActivitySavingRef.current = false;
+        updateReactData({ editDescriptionSaving: false, editDescriptionFunctionError: error.message || 'Unable to validate the Activity. Please try again.' }, true);
+        return;
+      }
+    }
     const originalCall = reactData.editDescriptionCall;
     const originalTarget = originalCall?.target || '';
     const originalParamsText = JSON.stringify(originalCall?.params ?? {}, null, 2);
@@ -2610,6 +2634,10 @@ export default ({ start_at }) => {
       exprValues[':call'] = updatedFunctionCall;
       if (reactData.editDescriptionCallExists) { exprValues[':originalCall'] = originalCall; }
     }
+    if (activityChanged) {
+      exprValues[':activity'] = reactData.editDescriptionActivityCode;
+      exprValues[':originalActivity'] = reactData.editDescriptionActivity;
+    }
     await dbClient
       .update({
         TableName: 'MenuV3',
@@ -2617,14 +2645,16 @@ export default ({ start_at }) => {
           client_id: state.session.client_id,
           menu_id: editDescriptionMenuId
         },
-        UpdateExpression: `set #d = :d, available_to = :a${allowAddExpr}${urlExpr}${functionChanged ? ', #call = :call' : ''}${colorExpr}`,
+        UpdateExpression: `set #d = :d, available_to = :a${allowAddExpr}${urlExpr}${functionChanged ? ', #call = :call' : ''}${activityChanged ? ', #activity = :activity' : ''}${colorExpr}`,
         ExpressionAttributeNames: {
           '#d': 'description',
           ...(editDescriptionHasUrl ? { '#u': 'url' } : {}),
           ...(functionChanged ? { '#call': 'call' } : {}),
+          ...(activityChanged ? { '#activity': 'activity' } : {}),
         },
-        ...(functionChanged ? {
-          ConditionExpression: reactData.editDescriptionCallExists ? '#call = :originalCall' : 'attribute_not_exists(#call)',
+        ...((functionChanged || activityChanged) ? {
+          ConditionExpression: activityChanged ? '#activity = :originalActivity'
+            : reactData.editDescriptionCallExists ? '#call = :originalCall' : 'attribute_not_exists(#call)',
         } : {}),
         ExpressionAttributeValues: exprValues
       })
@@ -2632,16 +2662,20 @@ export default ({ start_at }) => {
       .catch((error) => {
         saveWorked = false;
         cl({ 'Error updating MenuV3 description': error });
-        if (functionChanged) {
+        if (functionChanged || activityChanged) {
           updateReactData({
+            ...(activityChanged ? { editDescriptionSaving: false } : {}),
             editDescriptionFunctionError: error.code === 'ConditionalCheckFailedException'
-              ? 'This function was changed by someone else. Reload the menu before editing it again.'
+              ? `This ${activityChanged ? 'activity' : 'function'} was changed by someone else. Reload the menu before editing it again.`
               : 'Unable to save the menu item. Please try again.',
           }, true);
         }
       });
 
-    if (!saveWorked && functionChanged) { return; }
+    if (activityChanged) {
+      editMenuActivitySavingRef.current = false;
+    }
+    if (!saveWorked && (functionChanged || activityChanged)) { return; }
 
     if (saveWorked && editDescriptionItemType === 'message_target') {
       const updatedCall = {
@@ -2686,6 +2720,7 @@ export default ({ start_at }) => {
             else { delete cell.menuItemRec.color; }
             if (editDescriptionHasUrl) { cell.menuItemRec.url = editDescriptionUrl || ''; }
             if (functionChanged) { cell.menuItemRec.call = deepCopy(updatedFunctionCall); }
+            if (activityChanged) { cell.menuItemRec.activity = reactData.editDescriptionActivityCode; }
             if (editDescriptionItemType === 'message_target') {
               if (!cell.menuItemRec.call) { cell.menuItemRec.call = { target: 'MessageForm', params: { options: {} } }; }
               cell.menuItemRec.call.params = cell.menuItemRec.call.params || {};
@@ -2715,6 +2750,7 @@ export default ({ start_at }) => {
       editDescriptionTargets: [],
       editDescriptionUrl: '',
       editDescriptionHasUrl: false,
+      editDescriptionSaving: false,
       editDescriptionFunctionError: '',
       menu_hierarchy: reactData.menu_hierarchy.map(level => level ? [...level] : level),
       alert: saveWorked
@@ -3042,6 +3078,7 @@ export default ({ start_at }) => {
     ClientMaintenance,
     FormManagement,
     FormBuilder,
+    AccountAuthorizationManager,
     FormFillB,
     MessageForm,
     ShowGroup,
@@ -3318,6 +3355,7 @@ export default ({ start_at }) => {
   }
 
   async function handleAddMenuItem() {
+    if (reactData.addMenuDialogSaving || addMenuActivityValidationRef.current) { return; }
     const titleText = (reactData.addMenuDialogTitle || '').trim();
     const itemType = reactData.addMenuDialogType || (!reactData.is_support ? 'link' : null);
     const phoneDigits = (reactData.addMenuDialogPhone || '').replace(/\D/g, '');
@@ -3360,6 +3398,12 @@ export default ({ start_at }) => {
     }
 
     let functionCall;
+    if (itemType === 'activity') {
+      if (state.user?.account_class !== 'master') {
+        updateReactData({ alert: { severity: 'warning', title: 'Invalid Activity', message: 'Only master accounts can create Activity menu items.' } }, true);
+        return;
+      }
+    }
     if (itemType === 'function') {
       try {
         functionCall = parseMenuFunctionCall({
@@ -3369,6 +3413,15 @@ export default ({ start_at }) => {
         });
       } catch (error) {
         updateReactData({ alert: { severity: 'warning', title: 'Invalid Function', message: error.message } }, true);
+        return;
+      }
+    }
+
+    if (itemType === 'admin_item') {
+      try {
+        validateAdminMenuAction(state.user?.account_class, reactData.addMenuDialogAdminAction);
+      } catch (error) {
+        updateReactData({ alert: { severity: 'warning', title: 'Invalid Admin item', message: error.message } }, true);
         return;
       }
     }
@@ -3429,6 +3482,18 @@ export default ({ start_at }) => {
     }
 
     updateReactData({ addMenuDialogSaving: true, addMenuDialogUploadProgress: 0 }, true);
+    if (itemType === 'activity') {
+      addMenuActivityValidationRef.current = true;
+      try {
+        await validateMenuActivity(state.session.client_id, reactData.addMenuDialogActivity);
+      } catch (error) {
+        cl({ 'Error validating menu Activity': error });
+        updateReactData({ addMenuDialogSaving: false, alert: { severity: 'warning', title: 'Invalid Activity', message: error.message || 'Unable to validate the Activity. Please try again.' } }, true);
+        return;
+      } finally {
+        addMenuActivityValidationRef.current = false;
+      }
+    }
 
     const parentRec = await dbClient
       .get({
@@ -3551,8 +3616,10 @@ export default ({ start_at }) => {
         addMenuDialogLevel: null,
         addMenuDialogParent: null,
         addMenuDialogType: null,
+        addMenuDialogActivity: '',
         addMenuDialogFunctionTarget: '',
         addMenuDialogFunctionParamsText: '{}',
+        addMenuDialogAdminAction: '',
         addMenuDialogLinkSource: 'url',
         addMenuDialogTitle: '',
         addMenuDialogUrl: '',
@@ -3600,7 +3667,7 @@ export default ({ start_at }) => {
       }
     }
     const newMenuId = await deriveUniqueMenuId(titleText);
-    const newMenuItemType = (itemType === 'message_target') ? 'function' : (itemType === 'phone_dial') ? 'link' : itemType;
+    const newMenuItemType = (itemType === 'message_target' || itemType === 'activity') ? 'function' : (itemType === 'phone_dial') ? 'link' : itemType;
     const newMenuRec = {
       client_id: state.session.client_id,
       menu_id: newMenuId,
@@ -3634,6 +3701,12 @@ export default ({ start_at }) => {
     }
     else if (itemType === 'function') {
       newMenuRec.call = functionCall;
+    }
+    else if (itemType === 'activity') {
+      newMenuRec.activity = reactData.addMenuDialogActivity;
+    }
+    else if (itemType === 'admin_item') {
+      newMenuRec.admin_action = reactData.addMenuDialogAdminAction;
     }
     else {
       newMenuRec.children = ['add_item_instructions'];
@@ -3691,8 +3764,10 @@ export default ({ start_at }) => {
       addMenuDialogLevel: null,
       addMenuDialogParent: null,
       addMenuDialogType: null,
+      addMenuDialogActivity: '',
       addMenuDialogFunctionTarget: '',
       addMenuDialogFunctionParamsText: '{}',
+      addMenuDialogAdminAction: '',
       addMenuDialogLinkSource: 'url',
       addMenuDialogTitle: '',
       addMenuDialogUrl: '',
@@ -3844,6 +3919,156 @@ export default ({ start_at }) => {
     return false;
   };
 
+  const isAdminActionAvailable = (action) => {
+    switch (action) {
+      case 'switch_to_my_profile':
+      case 'reload_profile':
+        return state.session?.patient_id !== state.session?.user_id;
+      case 'manage_password': return !state.session?.kiosk_mode;
+      case 'manage_subscription': return !!state.accessList?.subscription?.subscription_active;
+      case 'switch_account': return proxyAuthority();
+      case 'switch_client': return proxyAuthority() && reactData.is_master;
+      case 'create_account': return createAccountAuthority();
+      case 'register_session': return !!state.session?.person_id;
+      case 'toggle_ui_mode': return canToggleUiMode;
+      case 'toggle_notifications': return isPushSupported() && Notification.permission !== 'denied';
+      case 'install': return canInstall;
+      case 'use_beta': return window.location.href.split('//')[1].slice(0, 1).toUpperCase() !== 'T';
+      case 'use_public': return window.location.href.split('//')[1].slice(0, 1).toUpperCase() === 'T';
+      case 'quick_search':
+      case 'edit_favorites':
+      case 'sign_out':
+      case 'restart':
+        return true;
+      default: return false;
+    }
+  };
+
+  const runAdminAction = async (action) => {
+    if (!isAdminActionAvailable(action)) {
+      updateReactData({
+        popupMenuOpen: false,
+        alert: { severity: 'warning', title: 'Action unavailable', message: 'This administration action is not available for your current account or device.' }
+      }, true);
+      return;
+    }
+    switch (action) {
+      case 'switch_to_my_profile':
+        updateReactData({ popupMenuOpen: false }, true);
+        await switchActiveAccount(session, (session.user_homeClient || session.client_id), {
+          id: session.user_id, name: session.user_display_name
+        });
+        break;
+      case 'reload_profile':
+        updateReactData({ popupMenuOpen: false }, true);
+        await switchActiveAccount(session, (state.session?.client_id || state.session?.user_homeClient), {
+          id: state.session?.patient_id, name: reactData.greetingName
+        }, { resetUser: true });
+        break;
+      case 'manage_password':
+        if (!state.hasOwnProperty('groups') || !state.groups.hasOwnProperty('adminHierarchy')) {
+          updateReactData({ alert: {
+            severity: 'warning', title: 'Still loading Group information',
+            message: 'AVA is still loading.  Wait just a moment and try again, please.'
+          } }, true);
+        } else {
+          pause();
+          updateReactData({ groupData: state.groups, showPasswordEdit: true, popupMenuOpen: false, showProfileEdit: true }, true);
+        }
+        break;
+      case 'manage_subscription':
+        window.open('https://families.avaseniorliving.com/p/login/9AQ4hT0kI91OcFidQQ');
+        break;
+      case 'switch_account':
+        updateReactData({ showPersonSelect: true, popupMenuOpen: false }, true);
+        break;
+      case 'switch_client':
+        updateReactData({ showClientSelect: true, popupMenuOpen: false }, true);
+        break;
+      case 'create_account':
+        pause();
+        updateReactData({ groupData: state.groups, showAddAccount: true, popupMenuOpen: false }, true);
+        break;
+      case 'register_session':
+        pause();
+        updateReactData({ showRedeemCodePrompt: true, popupMenuOpen: false }, true);
+        break;
+      case 'quick_search':
+        pause();
+        updateReactData({ showQuickSearch: true, popupMenuOpen: false }, true);
+        break;
+      case 'edit_favorites':
+        updateReactData({ editFavorites: !reactData.editFavorites, popupMenuOpen: false }, true);
+        break;
+      case 'toggle_ui_mode': {
+        const nextUseTileUI = !useTileUI;
+        void persistOpenMenusFromHierarchy(reactData.menu_hierarchy);
+        await saveUserUiTilesOverride(nextUseTileUI);
+        updateReactData({ uiTilesOverride: nextUseTileUI, editFavorites: !nextUseTileUI, popupMenuOpen: false }, true);
+        break;
+      }
+      case 'toggle_notifications':
+        if (isPushOptedIn(session.user_id)) {
+          await unsubscribeFromPush(session.user_id);
+          let remaining;
+          try {
+            remaining = await dbClient.query({
+              TableName: 'PushSubscriptions',
+              IndexName: 'person-index',
+              KeyConditionExpression: 'person_id = :pid',
+              FilterExpression: 'sub_status = :active',
+              ExpressionAttributeValues: { ':pid': session.user_id, ':active': 'active' },
+            }).promise();
+          } catch (error) {
+            cl({ 'Error checking remaining push subscriptions': error });
+            updateReactData({ popupMenuOpen: false, alert: {
+              severity: 'warning',
+              message: 'Alerts were disabled on this device, but AVA could not check your other devices. Please contact support.'
+            } }, true);
+            return;
+          }
+          await syncAlertDeliveryMethod(session.user_id, (remaining.Items?.length || 0) > 0);
+          updateReactData({ popupMenuOpen: false, alert: { severity: 'info', message: 'Alert messaging has been disabled for your account on this device.' } }, true);
+        } else {
+          const result = await initPushNotifications(session.user_id);
+          if (result.success) {
+            await syncAlertDeliveryMethod(session.user_id, true);
+            updateReactData({ popupMenuOpen: false, alert: { severity: 'success', message: 'Alert messaging is now enabled for your account on this device.' } }, true);
+          } else {
+            const message = result.reason === 'storage_error'
+              ? 'Push notification storage needs to be cleared. In Chrome: click the lock icon in the address bar → Site settings → Clear data, then reload AVA and try again. (Or in DevTools: Application → Storage → Clear site data.)'
+              : 'Notifications could not be enabled. Please check your browser settings and try again.';
+            updateReactData({ popupMenuOpen: false, alert: { severity: 'warning', message } }, true);
+          }
+        }
+        break;
+      case 'install':
+        updateReactData({ popupMenuOpen: false }, true);
+        if (isIOS) { updateReactData({ showIosInstall: true }, true); }
+        else { onWebInstall(); }
+        break;
+      case 'sign_out':
+        await accessLog(session.user_id, '*na*', 'Manual sign-out');
+        removeCookie('AVAuser', { path: '/' });
+        await clearPushSubscriptionFromDB(session.user_id);
+        Auth.signOut().then(() => {
+          window.location.replace(`${window.location.origin}?client=${state.session.client_id}`);
+        });
+        break;
+      case 'restart':
+        window.location.replace(`${window.location.href.split('?')[0]}?rel=${new Date().getTime()}`);
+        break;
+      case 'use_beta':
+        window.location.replace(`https://test.smsoftware.io?rel=${new Date().getTime()}`);
+        break;
+      case 'use_public':
+        window.location.replace(`https://dev.smsoftware.io?rel=${new Date().getTime()}`);
+        break;
+      default:
+        break;
+    }
+  };
+
   // Last-resort fallback for the voice "open <menu item>" intent: expands EVERY collapsed
   // 'menu'-type (folder) node across the whole authorized tree, one level at a time, by reusing
   // batchGetMenuItems - the same lazy-loading fetch a real tap on a folder triggers - for every
@@ -3949,6 +4174,10 @@ export default ({ start_at }) => {
         levelPages: reactData.levelPages
       }, true);
       void persistOpenMenusFromHierarchy(reactData.menu_hierarchy);
+    }
+    else if (normalizedMenuType === 'admin_item') {
+      void activityLog(this_item.menu_id, this_item.description?.long);
+      await runAdminAction(this_item.admin_action);
     }
     else if (this_item.menu_itemType === 'function') {
       void activityLog(this_item.menu_id, this_item.description?.long);
@@ -5143,7 +5372,7 @@ export default ({ start_at }) => {
               title: this_item.description?.short,
               message: <div>
                 ID: {this_item.menu_id}<br />
-                Type: {this_item.menu_itemType}{this_item.url && <><br />URL: {Array.isArray(this_item.url) ? `${this_item.url.length} slide(s)` : (this_item.url.length > 60 ? this_item.url.slice(0, 60) + '…' : this_item.url)}</>}<br />
+                Type: {this_item.menu_itemType === 'function' && this_item.activity != null ? 'Activity' : this_item.menu_itemType}{this_item.url && <><br />URL: {Array.isArray(this_item.url) ? `${this_item.url.length} slide(s)` : (this_item.url.length > 60 ? this_item.url.slice(0, 60) + '…' : this_item.url)}</>}<br />
                 Security: {describeAvailableTo(this_item.available_to)}<br />
               </div>,
               editMenuItem: canEditFromAlert
@@ -5157,9 +5386,9 @@ export default ({ start_at }) => {
                   color: this_item.color || null,
                   parent: this_cell.parent || null,
                   can_delete: canDeleteThisCard,
-                  item_type: this_item.menu_itemType === 'menu' ? 'menu' : ((this_item.call?.target === 'MessageForm' && Array.isArray(this_item.call?.params?.options?.recipients) && this_item.call.params.options.recipients.length > 0) ? 'message_target' : this_item.menu_itemType),
+                  item_type: this_item.menu_itemType === 'menu' ? 'menu' : ((!this_item.activity && this_item.call?.target === 'MessageForm' && Array.isArray(this_item.call?.params?.options?.recipients) && this_item.call.params.options.recipients.length > 0) ? 'message_target' : this_item.menu_itemType),
                   targets: deepCopy(this_item.call?.params?.options?.recipients || []),
-                  activity: !!this_item.activity,
+                  activity: this_item.activity || '',
                   call_exists: Object.prototype.hasOwnProperty.call(this_item, 'call'),
                   call: this_item.call === undefined ? null : deepCopy(this_item.call),
                   url: (typeof this_item.url === 'string') ? this_item.url : '',
@@ -5402,8 +5631,10 @@ export default ({ start_at }) => {
                     addMenuDialogLevel: level_index + 1,
                     addMenuDialogParent: this_item.menu_id,
                     addMenuDialogType: null,
+                    addMenuDialogActivity: '',
                     addMenuDialogFunctionTarget: '',
                     addMenuDialogFunctionParamsText: '{}',
+                    addMenuDialogAdminAction: '',
                     addMenuDialogLinkSource: 'url',
                     addMenuDialogTitle: '',
                     addMenuDialogUrl: '',
@@ -5636,20 +5867,8 @@ export default ({ start_at }) => {
               }}
               keepMounted>
               <MenuList className={classes.popUpMenu}>
-                {(state.session?.patient_id !== state.session?.user_id) && (
-                  <MenuItem onClick={async () => {
-                    updateReactData({
-                      popupMenuOpen: false
-                    }, true);
-                    await switchActiveAccount(
-                      session,
-                      (session.user_homeClient || session.client_id),
-                      {
-                        id: session.user_id,
-                        name: session.user_display_name
-                      }
-                    );
-                  }}>
+                {isAdminActionAvailable('switch_to_my_profile') && (
+                  <MenuItem onClick={() => runAdminAction('switch_to_my_profile')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'switch2self'}
@@ -5659,22 +5878,8 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 )}
-                {(state.session?.patient_id !== state.session?.user_id) && (
-                  <MenuItem onClick={async () => {
-                    //  let sessionObject = JSON.parse(sessionStorage.getItem('AVASessionData'));
-                    updateReactData({
-                      popupMenuOpen: false
-                    }, true);
-                    await switchActiveAccount(
-                      session,
-                      (state.session?.client_id || state.session?.user_homeClient),
-                      {
-                        id: state.session?.patient_id,
-                        name: reactData.greetingName
-                      },
-                      { resetUser: true }
-                    );
-                  }}>
+                {isAdminActionAvailable('reload_profile') && (
+                  <MenuItem onClick={() => runAdminAction('reload_profile')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'switch2self'}
@@ -5684,27 +5889,8 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 )}
-                {!state.session?.kiosk_mode && (
-                  <MenuItem onClick={async () => {
-                    if (!state.hasOwnProperty('groups') || !state.groups.hasOwnProperty('adminHierarchy')) {
-                      updateReactData({
-                        alert: {
-                          severity: 'warning',
-                          title: 'Still loading Group information',
-                          message: `AVA is still loading.  Wait just a moment and try again, please.`
-                        }
-                      }, true);
-                    }
-                    else {
-                      pause();
-                      updateReactData({
-                        groupData: state.groups,
-                        showPasswordEdit: true,
-                        popupMenuOpen: false,
-                        showProfileEdit: true
-                      }, true);
-                    }
-                  }}>
+                {isAdminActionAvailable('manage_password') && (
+                  <MenuItem onClick={() => runAdminAction('manage_password')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'vRowSwitch'}
@@ -5717,15 +5903,9 @@ export default ({ start_at }) => {
                   </MenuItem>
                 )
                 }
-                {(
-                  state.hasOwnProperty('accessList') &&
-                  state.accessList.hasOwnProperty('subscription') &&
-                  state.accessList.subscription.subscription_active
-                )
+                {isAdminActionAvailable('manage_subscription')
                   &&
-                  <MenuItem onClick={() => {
-                    window.open(`https://families.avaseniorliving.com/p/login/9AQ4hT0kI91OcFidQQ`);
-                  }}>
+                  <MenuItem onClick={() => runAdminAction('manage_subscription')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'vRowSwitch'}
@@ -5735,14 +5915,9 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 }
-                {proxyAuthority()
+                {isAdminActionAvailable('switch_account')
                   &&
-                  <MenuItem onClick={() => {
-                    updateReactData({
-                      showPersonSelect: true,
-                      popupMenuOpen: false
-                    }, true);
-                  }}>
+                  <MenuItem onClick={() => runAdminAction('switch_account')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'vRowSwitch'}
@@ -5752,14 +5927,9 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 }
-                {proxyAuthority() && reactData.is_master
+                {isAdminActionAvailable('switch_client')
                   &&
-                  <MenuItem onClick={() => {
-                    updateReactData({
-                      showClientSelect: true,
-                      popupMenuOpen: false
-                    }, true);
-                  }}>
+                  <MenuItem onClick={() => runAdminAction('switch_client')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'vRowSwitch'}
@@ -5769,16 +5939,9 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 }
-                {createAccountAuthority()
+                {isAdminActionAvailable('create_account')
                   &&
-                  <MenuItem onClick={async () => {
-                    pause();
-                    updateReactData({
-                      groupData: state.groups,
-                      showAddAccount: true,
-                      popupMenuOpen: false
-                    }, true);
-                  }}>
+                  <MenuItem onClick={() => runAdminAction('create_account')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'vRowCreate'}
@@ -5788,14 +5951,8 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 }
-                {state.session?.person_id &&
-                  <MenuItem onClick={async () => {
-                    pause();
-                    updateReactData({
-                      showRedeemCodePrompt: true,
-                      popupMenuOpen: false
-                    }, true);
-                  }}>
+                {isAdminActionAvailable('register_session') &&
+                  <MenuItem onClick={() => runAdminAction('register_session')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'vRowRedeem'}
@@ -5805,13 +5962,7 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 }
-                <MenuItem onClick={async () => {
-                  pause();
-                  updateReactData({
-                    showQuickSearch: true,
-                    popupMenuOpen: false
-                  }, true);
-                }}>
+                <MenuItem onClick={() => runAdminAction('quick_search')}>
                   <Box
                     display='flex' flexDirection='row' alignItems={'center'}
                     key={'vRowCreate'}
@@ -5820,12 +5971,7 @@ export default ({ start_at }) => {
                     <Typography className={classes.popUpMenuRow} >{'Quick Search'}</Typography>
                   </Box>
                 </MenuItem>
-                <MenuItem onClick={() => {
-                  updateReactData({
-                    editFavorites: !reactData.editFavorites,
-                    popupMenuOpen: false
-                  }, true);
-                }}>
+                <MenuItem onClick={() => runAdminAction('edit_favorites')}>
                   <Box
                     display='flex' flexDirection='row' alignItems={'center'}
                     key={'vRowEditFavorites'}
@@ -5836,17 +5982,8 @@ export default ({ start_at }) => {
                     </Typography>
                   </Box>
                 </MenuItem>
-                {canToggleUiMode &&
-                  <MenuItem onClick={async () => {
-                    const nextUseTileUI = !useTileUI;
-                    void persistOpenMenusFromHierarchy(reactData.menu_hierarchy);
-                    await saveUserUiTilesOverride(nextUseTileUI);
-                    updateReactData({
-                      uiTilesOverride: nextUseTileUI,
-                      editFavorites: !nextUseTileUI,
-                      popupMenuOpen: false,
-                    }, true);
-                  }}>
+                {isAdminActionAvailable('toggle_ui_mode') &&
+                  <MenuItem onClick={() => runAdminAction('toggle_ui_mode')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'vRowUiMode'}
@@ -5876,42 +6013,8 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 }
-                {isPushSupported() && Notification.permission !== 'denied' &&
-                  <MenuItem onClick={async () => {
-                    if (isPushOptedIn(session.user_id)) {
-                      await unsubscribeFromPush(session.user_id);
-                      // Check if any active subscriptions remain for this person
-                      const remaining = await dbClient.query({
-                        TableName: 'PushSubscriptions',
-                        IndexName: 'person-index',
-                        KeyConditionExpression: 'person_id = :pid',
-                        FilterExpression: 'sub_status = :active',
-                        ExpressionAttributeValues: { ':pid': session.user_id, ':active': 'active' },
-                      }).promise().catch(() => ({ Items: [] }));
-                      await syncAlertDeliveryMethod(session.user_id, (remaining.Items?.length || 0) > 0);
-                      updateReactData({
-                        popupMenuOpen: false,
-                        alert: { severity: 'info', message: 'Alert messaging has been disabled for your account on this device.' }
-                      }, true);
-                    } else {
-                      const result = await initPushNotifications(session.user_id);
-                      if (result.success) {
-                        await syncAlertDeliveryMethod(session.user_id, true);
-                        updateReactData({
-                          popupMenuOpen: false,
-                          alert: { severity: 'success', message: 'Alert messaging is now enabled for your account on this device.' }
-                        }, true);
-                      } else {
-                        const message = result.reason === 'storage_error'
-                          ? 'Push notification storage needs to be cleared. In Chrome: click the lock icon in the address bar → Site settings → Clear data, then reload AVA and try again. (Or in DevTools: Application → Storage → Clear site data.)'
-                          : 'Notifications could not be enabled. Please check your browser settings and try again.';
-                        updateReactData({
-                          popupMenuOpen: false,
-                          alert: { severity: 'warning', message }
-                        }, true);
-                      }
-                    }
-                  }}>
+                {isAdminActionAvailable('toggle_notifications') &&
+                  <MenuItem onClick={() => runAdminAction('toggle_notifications')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'vRowPushNotify'}
@@ -5923,15 +6026,8 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 }
-                {canInstall &&
-                  <MenuItem onClick={() => {
-                    updateReactData({ popupMenuOpen: false }, true);
-                    if (isIOS) {
-                      updateReactData({ showIosInstall: true }, true);
-                    } else {
-                      onWebInstall();
-                    }
-                  }}>
+                {isAdminActionAvailable('install') &&
+                  <MenuItem onClick={() => runAdminAction('install')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'vRowInstall'}
@@ -5941,15 +6037,7 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 }
-                <MenuItem onClick={async () => {
-                  await accessLog(session.user_id, `*na*`, `Manual sign-out`);
-                  removeCookie("AVAuser", { path: '/' });
-                  await clearPushSubscriptionFromDB(session.user_id);
-                  Auth.signOut().then(() => {
-                    let jumpTo = window.location.origin;
-                    window.location.replace(`${jumpTo}?client=${state.session.client_id}`);
-                  });
-                }}>
+                <MenuItem onClick={() => runAdminAction('sign_out')}>
                   <Box
                     display='flex' flexDirection='row' alignItems={'center'}
                     key={'vRowSignOut'}
@@ -5959,9 +6047,7 @@ export default ({ start_at }) => {
                   </Box>
                 </MenuItem>
                 <MenuItem
-                  onClick={async () => {
-                    window.location.replace(`${window.location.href.split('?')[0]}?rel=${new Date().getTime()}`);
-                  }}>
+                  onClick={() => runAdminAction('restart')}>
                   <Box
                     display='flex' flexDirection='row' alignItems={'center'}
                     key={'restart_menu_option'}
@@ -5970,11 +6056,9 @@ export default ({ start_at }) => {
                     <Typography className={classes.popUpMenuRow} >{'Restart AVA'}</Typography>
                   </Box>
                 </MenuItem>
-                {(window.location.href.split('//')[1].slice(0, 1).toUpperCase() !== 'T') &&
+                {isAdminActionAvailable('use_beta') &&
                   <MenuItem
-                    onClick={async () => {
-                      window.location.replace(`https://test.smsoftware.io?rel=${new Date().getTime()}`);
-                    }}>
+                    onClick={() => runAdminAction('use_beta')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'use_beta_menu_option'}
@@ -5984,11 +6068,9 @@ export default ({ start_at }) => {
                     </Box>
                   </MenuItem>
                 }
-                {(window.location.href.split('//')[1].slice(0, 1).toUpperCase() === 'T') &&
+                {isAdminActionAvailable('use_public') &&
                   <MenuItem
-                    onClick={async () => {
-                      window.location.replace(`https://dev.smsoftware.io?rel=${new Date().getTime()}`);
-                    }}>
+                    onClick={() => runAdminAction('use_public')}>
                     <Box
                       display='flex' flexDirection='row' alignItems={'center'}
                       key={'use_public_menu_option'}
@@ -6070,8 +6152,10 @@ export default ({ start_at }) => {
                           addMenuDialogLevel: level_index,
                           addMenuDialogParent: parentMenuId,
                           addMenuDialogType: null,
+                          addMenuDialogActivity: '',
                           addMenuDialogFunctionTarget: '',
                           addMenuDialogFunctionParamsText: '{}',
+                          addMenuDialogAdminAction: '',
                           addMenuDialogLinkSource: 'url',
                           addMenuDialogTitle: '',
                           addMenuDialogUrl: '',
@@ -6818,8 +6902,10 @@ export default ({ start_at }) => {
                     addMenuDialogLevel: null,
                     addMenuDialogParent: null,
                     addMenuDialogType: null,
+                    addMenuDialogActivity: '',
                     addMenuDialogFunctionTarget: '',
                     addMenuDialogFunctionParamsText: '{}',
+                    addMenuDialogAdminAction: '',
                     addMenuDialogLinkSource: 'url',
                     addMenuDialogTitle: '',
                     addMenuDialogUrl: '',
@@ -6846,15 +6932,19 @@ export default ({ start_at }) => {
                   borderRadius: '30px',
                   borderWidth: 2,
                   borderStyle: 'solid',
-                  borderColor: 'black'
+                  borderColor: 'black',
+                  overflow: 'hidden'
                 }
               }}
               fullWidth
             >
-              <Box p={2}>
-                <Typography style={AVATextStyle({ size: 1.2, bold: true, margin: { bottom: 0.5 } })}>
-                  {'Add Something New'}
-                </Typography>
+              <Box p={2} display='flex' flexDirection='column' style={{ flex: '1 1 auto', minHeight: 0, overflow: 'hidden' }}>
+                <Box style={{ flexShrink: 0 }}>
+                  <Typography style={AVATextStyle({ size: 1.2, bold: true, margin: { bottom: 0.5 } })}>
+                    {'Add Something New'}
+                  </Typography>
+                </Box>
+                <Box style={{ flex: '1 1 auto', minHeight: 0, overflowY: 'auto', overflowX: 'hidden', paddingRight: 4 }}>
                 <TextField
                   fullWidth
                   margin='dense'
@@ -6886,8 +6976,12 @@ export default ({ start_at }) => {
                       <FormControlLabel value='message_target' control={<Radio color='primary' />} label='One-tap Message' />
                       <FormControlLabel value='phone_dial' control={<Radio color='primary' />} label='Auto-dial Phone' />
                       {state.user?.account_class === 'master' &&
-                        <FormControlLabel value='function' control={<Radio color='primary' />} label='Function' />
+                        <>
+                          <FormControlLabel value='function' control={<Radio color='primary' />} label='Function' />
+                          <FormControlLabel value='activity' control={<Radio color='primary' />} label='Activity' />
+                        </>
                       }
+                      <FormControlLabel value='admin_item' control={<Radio color='primary' />} label='Admin item' />
                     </RadioGroup>
                   </React.Fragment>
                 }
@@ -6903,6 +6997,16 @@ export default ({ start_at }) => {
                       ...(patch.paramsText !== undefined ? { addMenuDialogFunctionParamsText: patch.paramsText } : {}),
                     }, true)}
                   />
+                }
+                {state.user?.account_class === 'master' && reactData.addMenuDialogType === 'activity' &&
+                  <MenuActivityField clientId={state.session.client_id} value={reactData.addMenuDialogActivity}
+                    disabled={reactData.addMenuDialogSaving}
+                    onChange={addMenuDialogActivity => updateReactData({ addMenuDialogActivity }, true)} />
+                }
+
+                {reactData.is_support && reactData.addMenuDialogType === 'admin_item' &&
+                  <AdminMenuItemFields value={reactData.addMenuDialogAdminAction} disabled={reactData.addMenuDialogSaving}
+                    onChange={addMenuDialogAdminAction => updateReactData({ addMenuDialogAdminAction }, true)} />
                 }
 
                 {(reactData.addMenuDialogType === 'link' || !reactData.is_support) &&
@@ -7162,7 +7266,8 @@ export default ({ start_at }) => {
                     />
                   </Box>
                 </Box>
-                <Box display='flex' justifyContent='center' mt={2}>
+                </Box>
+                <Box display='flex' justifyContent='center' mt={2} style={{ flexShrink: 0 }}>
                   <Button
                     className={AVAClass.AVAButton}
                     variant='contained'
@@ -7187,8 +7292,10 @@ export default ({ start_at }) => {
                           addMenuDialogLevel: null,
                           addMenuDialogParent: null,
                           addMenuDialogType: null,
+                          addMenuDialogActivity: '',
                           addMenuDialogFunctionTarget: '',
                           addMenuDialogFunctionParamsText: '{}',
+                          addMenuDialogAdminAction: '',
                           addMenuDialogLinkSource: 'url',
                           addMenuDialogTitle: '',
                           addMenuDialogUrl: '',
@@ -7277,7 +7384,8 @@ export default ({ start_at }) => {
                       editDescriptionCanDelete: !!edit.can_delete,
                       editDescriptionItemType: edit.item_type || null,
                       editDescriptionTargets: deepCopy(edit.targets || []),
-                      editDescriptionActivity: !!edit.activity,
+                      editDescriptionActivity: edit.activity || '',
+                      editDescriptionActivityCode: edit.activity || '',
                       editDescriptionCallExists: !!edit.call_exists,
                       editDescriptionCall: edit.call === undefined ? null : deepCopy(edit.call),
                       editDescriptionFunctionTarget: edit.call?.target || '',
@@ -7461,12 +7569,16 @@ export default ({ start_at }) => {
       {reactData.editDescriptionDialog &&
         <Dialog
           open={reactData.editDescriptionDialog}
-          onClose={() => updateReactData({ editDescriptionDialog: false, editDescriptionDenyMode: false, editDescriptionColor: null, editDescriptionItemType: null, editDescriptionTargets: [], editDescriptionUrl: '', editDescriptionHasUrl: false }, true)}
+          onClose={() => {
+            if (!editMenuActivitySavingRef.current) {
+              updateReactData({ editDescriptionDialog: false, editDescriptionDenyMode: false, editDescriptionColor: null, editDescriptionItemType: null, editDescriptionTargets: [], editDescriptionUrl: '', editDescriptionHasUrl: false }, true);
+            }
+          }}
           classes={{ paper: classes.clientPopUp }}
           PaperProps={{ style: { overflow: 'hidden' } }}
           fullWidth
         >
-          <Box p={3} display='flex' flexDirection='column' style={{ minHeight: 0, overflow: 'hidden' }}>
+          <Box p={3} display='flex' flexDirection='column' style={{ flex: '1 1 auto', minHeight: 0, overflow: 'hidden' }}>
             {/* Title row: "Edit Menu Item" + optional trash-can delete button */}
             <Box display='flex' alignItems='center' justifyContent='space-between' style={{ marginBottom: 8, flexShrink: 0 }}>
               <Typography variant='h6'>Edit Menu Item</Typography>
@@ -7475,6 +7587,7 @@ export default ({ start_at }) => {
                   size='small'
                   style={{ color: '#c62828' }}
                   title='Delete this item'
+                  disabled={reactData.editDescriptionSaving}
                   onClick={() => {
                     updateReactData({
                       editDescriptionDialog: false,
@@ -7493,6 +7606,7 @@ export default ({ start_at }) => {
             </Box>
             {/* Scrollable body between the fixed title row and the fixed button row */}
             <Box style={{ flex: '1 1 auto', minHeight: 0, overflowY: 'auto', overflowX: 'hidden', paddingTop: 8, paddingRight: 4 }}>
+            <fieldset disabled={reactData.editDescriptionSaving} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
             <TextField
               label='Short description'
               value={reactData.editDescriptionShort}
@@ -7546,6 +7660,13 @@ export default ({ start_at }) => {
                   <Alert severity='error'>{reactData.editDescriptionFunctionError}</Alert>
                 }
               </React.Fragment>
+            }
+            {state.user?.account_class === 'master' && reactData.editDescriptionItemType === 'function' && reactData.editDescriptionActivity &&
+              <Box mb={2}>
+                <MenuActivityField clientId={state.session.client_id} value={reactData.editDescriptionActivityCode}
+                  onChange={editDescriptionActivityCode => updateReactData({ editDescriptionActivityCode, editDescriptionFunctionError: '' }, true)} />
+                {reactData.editDescriptionFunctionError && <Alert severity='error'>{reactData.editDescriptionFunctionError}</Alert>}
+              </Box>
             }
             <Box display='flex' alignItems='center' style={{ marginBottom: 16 }}>
               <Typography variant='caption' style={{ color: 'gray', marginRight: 12, whiteSpace: 'nowrap' }}>{'Color'}</Typography>
@@ -7671,6 +7792,7 @@ export default ({ start_at }) => {
                 </Button>
               </Box>
             }
+            </fieldset>
             </Box>
             {/* Bottom row: Move to End + Cancel (left), Save (right) */}
             <Box display='flex' justifyContent='space-between' alignItems='center' style={{ flexShrink: 0, paddingTop: 12 }}>
@@ -7680,6 +7802,7 @@ export default ({ start_at }) => {
                     className={AVAClass.AVAButton}
                     style={{ backgroundColor: '#1565c0', color: 'white' }}
                     size='small'
+                    disabled={reactData.editDescriptionSaving}
                     startIcon={<LastPageIcon />}
                     onClick={async () => {
                       const parentId = reactData.editDescriptionParent;
@@ -7721,6 +7844,7 @@ export default ({ start_at }) => {
                   className={AVAClass.AVAButton}
                   style={{ backgroundColor: 'red', color: 'white' }}
                   size='small'
+                  disabled={reactData.editDescriptionSaving}
                   onClick={() => updateReactData({ editDescriptionDialog: false, editDescriptionDenyMode: false, editDescriptionColor: null, editDescriptionItemType: null, editDescriptionTargets: [], editDescriptionUrl: '', editDescriptionHasUrl: false }, true)}
                 >
                   Cancel
@@ -7730,6 +7854,7 @@ export default ({ start_at }) => {
                 className={AVAClass.AVAButton}
                 style={{ backgroundColor: 'green', color: 'white' }}
                 size='small'
+                disabled={reactData.editDescriptionSaving}
                 onClick={handleSaveDescription}
               >
                 Save
