@@ -2,7 +2,7 @@ import React from 'react';
 import { fireEvent, render, screen, wait } from '@testing-library/react';
 import { ThemeProvider, createMuiTheme } from '@material-ui/core/styles';
 import GroupPhotoDirectory from './GroupPhotoDirectory';
-import { resolveData } from '../../util/AVAUtilities';
+import { lambda, resolveData } from '../../util/AVAUtilities';
 
 const mockState = { profile: { account_class: 'user' }, session: { client_id: 'client' }, accessList: {} };
 
@@ -55,9 +55,30 @@ const directory = (members = [person], options = {}) => (
 beforeEach(() => {
   mockState.session = { client_id: 'client' };
   jest.resetAllMocks();
+  lambda.invoke.mockReturnValue({ promise: () => Promise.resolve({ Payload: '{"status":200}' }) });
   resolveData.mockImplementation(async (client, id, fields) => fields.map(field => ({
     formatted: values[field], meta: { field_id: field, status: 'resolved_from_path' }
   })));
+});
+
+it('passes the current field configuration and no-contact setting to print', async () => {
+  mockState.session.directory_format = { field_list: fieldList };
+  render(directory([person], { hideContactInfo: true }));
+  fireEvent.click(screen.getByRole('button', { name: 'Print' }));
+  const body = JSON.parse(lambda.invoke.mock.calls[0][0].Payload).body;
+  expect(body.directory_format.field_list).toEqual(fieldList);
+  expect(body.hideContactInfo).toBe(true);
+  expect(await screen.findByText('Directory Print Submitted')).toBeInTheDocument();
+});
+
+it('reports a print Lambda error rather than showing success', async () => {
+  lambda.invoke.mockReturnValue({ promise: () => Promise.resolve({
+    FunctionError: 'Unhandled', Payload: JSON.stringify({ errorMessage: 'Dictionary lookup failed' }),
+  }) });
+  render(directory());
+  fireEvent.click(screen.getByRole('button', { name: 'Print' }));
+  expect(await screen.findByText(/Dictionary lookup failed/)).toBeInTheDocument();
+  expect(screen.queryByText('Directory Print Submitted')).not.toBeInTheDocument();
 });
 
 it('keeps name and title and replaces other text with ordered resolved fields and contact links', async () => {

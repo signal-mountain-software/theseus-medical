@@ -403,15 +403,19 @@ For example:
 
 The photo, name and available `role_or_title` always appear. The configured
 fields replace the other default card lines; an empty array shows no additional
-lines. Without `field_list`, the existing card layout is used. Values are
+lines. Without `field_list`, the existing card layout is used, and `addressStyle`
+can be `*none`, `apartment_suite`, or `short` for both on-screen and printed
+cards. Values are
 resolved using the client's dictionary, and empty values are omitted. Cell and
 home phone and email have icons and links; work phone has a link but no icon.
 The `cell_phone`, `home_phone`, `work_phone`, and `email` keys are hidden when
 contact information is suppressed. Other configured keys remain visible, so
-avoid using other keys for contact data in a no-contact directory. This setting
-affects on-screen cards, not the separately generated print directory.
+avoid using other keys for contact data in a no-contact directory. The photo
+directory's Print action passes this configuration and its contact visibility
+setting to the print Lambda. The PDF also continues to honor each person's
+private messaging flags.
 
-The frontend Data Dictionary resolver supports these computed field types:
+The frontend and print directory resolvers support these computed field types:
 
 - `primary_caregiver`: the family record's `primary_contact.name`, or the
   corresponding person's name if only `primary_contact.id` is present.
@@ -423,8 +427,8 @@ one of these `type` values before adding them to `field_list`. These types do
 not require a source or path. The resolver uses the person's `family_id`, or
 the first `family_groups` entry when `family_id` is absent, and looks up the
 family using `client-family-index`. If no family exists, the caregiver is
-empty and family members is an empty array. These types are not yet available
-in the independently deployed Lambda resolver copies.
+empty and family members is an empty array. The single-file print Lambda embeds
+its resolver; other independently deployed Lambda resolver copies are unchanged.
 
 ## Available Scripts
 

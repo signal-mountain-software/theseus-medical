@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, wait } from '@testing-library/react';
 import { ThemeProvider, createMuiTheme } from '@material-ui/core/styles';
 import GroupPhotoDirectory from './GroupPhotoDirectory';
 import { getPerson } from '../../util/AVAPeople';
@@ -132,7 +132,7 @@ it('filters group members that are loaded by person ID', async () => {
   expect(await screen.findByText('John Doe')).toBeInTheDocument();
 });
 
-it('prints the intersection of selected groups and text search, and disables print for no matches', () => {
+it('prints the intersection of selected groups and text search, and disables print for no matches', async () => {
   const members = [
     { person_id: 'p1', name: { first: 'Jane', last: 'Doe' } },
     { person_id: 'p2', name: { first: 'John', last: 'Doe' } },
@@ -146,18 +146,20 @@ it('prints the intersection of selected groups and text search, and disables pri
   const print = screen.getByRole('button', { name: 'Print' });
   fireEvent.click(print);
   expect(JSON.parse(lambda.invoke.mock.calls[0][0].Payload).body.person_id).toEqual(['p1', 'p3', 'p2']);
+  await wait(() => expect(print).not.toBeDisabled());
 
   fireEvent.click(screen.getByRole('checkbox', { name: 'Residents' }));
   typeSearch('john');
   fireEvent.click(print);
   expect(JSON.parse(lambda.invoke.mock.calls[1][0].Payload).body.person_id).toEqual(['p2']);
+  await wait(() => expect(print).not.toBeDisabled());
 
   typeSearch('no match');
   expect(print).toBeDisabled();
   expect(lambda.invoke).toHaveBeenCalledTimes(2);
 });
 
-it('prints every matching person, including people beyond the first rendered batch', () => {
+it('prints every matching person, including people beyond the first rendered batch', async () => {
   const height = jest.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(5000);
   try {
     const members = Array.from({ length: 35 }, (_, i) => ({
@@ -168,6 +170,7 @@ it('prints every matching person, including people beyond the first rendered bat
     expect(screen.getByText('more...')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Print' }));
     expect(JSON.parse(lambda.invoke.mock.calls[0][0].Payload).body.person_id).toEqual(members.map(person => person.person_id));
+    await wait(() => expect(screen.getByRole('button', { name: 'Print' })).not.toBeDisabled());
   } finally {
     height.mockRestore();
   }

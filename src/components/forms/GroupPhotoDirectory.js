@@ -773,6 +773,8 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
                     requestor: pPatient || state.session.patient_id,
                     report_title: directoryTitle,
                     paperSize: (state?.session?.directory_format?.paperSize || [563, 750]),
+                    directory_format: directoryFormat || {},
+                    hideContactInfo: !showContactInfo,
                     showImages: true,
                     person_id: printablePersonIDs,
                 }
@@ -780,35 +782,24 @@ export default function GroupPhotoDirectory({ options = {}, onReset = () => { } 
         };
 
         setRequestingPrint(true);
-        let goodSubmit = true;
-        lambda
-            .invoke(invokeParams)
-            .promise()
-            //        .then((lambda_response) => {
-            //            if (lambda_response.StatusCode === 200) {
-            //                const response = JSON.parse(lambda_response.Payload);
-            //                const url = response?.body?.Location || '';
-            //                setSnackbar({
-            //                    severity: 'success',
-            //                    title: 'Directory Ready',
-            //                    message: url
-            //                        ? <span>Directory print complete. <a href={url} target='_blank' rel='noopener noreferrer' style={{ color: 'white' }}>Tap here to view it.</a></span>
-            //                        : 'Directory print has completed.'
-            //                });
-            //            }
-            //        })
-            .catch((error) => {
-                goodSubmit = false;
-                setSnackbar({ severity: 'error', title: 'Print Failed', message: `AVA encountered an error while requesting a Group Directory. Error is ${error.message}` });
-            });
-        if (goodSubmit) {
+        try {
+            const result = await lambda.invoke(invokeParams).promise();
+            const response = result?.Payload ? JSON.parse(result.Payload) : null;
+            if (result?.FunctionError || (response?.status && response.status >= 400)) {
+                throw new Error(response?.errorMessage || response?.body || 'The print service failed.');
+            }
             setSnackbar({
                 severity: 'success',
                 title: 'Directory Print Submitted',
                 message: `We'll notify you when it's ready.`
             });
         }
-        setRequestingPrint(false);
+        catch (error) {
+            setSnackbar({ severity: 'error', title: 'Print Failed', message: `AVA encountered an error while requesting a Group Directory. Error is ${error.message}` });
+        }
+        finally {
+            setRequestingPrint(false);
+        }
     }
 
     return (
