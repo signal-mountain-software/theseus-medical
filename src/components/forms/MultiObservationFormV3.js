@@ -16,7 +16,8 @@ import { makeName, getImage, getPerson } from '../../util/AVAPeople';
 import { deepCopy, titleCase, sentenceCase, makeArray, s3, isObject, isEmpty, dbClient, cl, resolveVariables } from '../../util/AVAUtilities';
 import { getActivity } from '../../util/AVAObservations';
 import { makeDate } from '../../util/AVADateTime';
-import { buildDisplayRows, buildQualifiers } from '../../util/AVAActivityLoaderV3';
+import { buildDisplayRows, buildQualifiers, getActivityDetail } from '../../util/AVAActivityLoaderV3';
+import { capturedDateKey, preserveCapturedDateRows, resolveCapturedDate, selectedCapturedDate } from '../../util/AVACapturedDate';
 import { putServiceRequest, getServiceRequests, updateServiceRequest, formatServiceRequestDetails, validRequestStatus } from '../../util/AVAServiceRequest';
 import { mealTicketFormat, prepareMessage, sendMessages, resolveMessageVariables } from '../../util/AVAMessages';
 
@@ -26,7 +27,7 @@ import { AVAclasses, AVADefaults, AVATextStyle } from '../../util/AVAStyles';
 import { Card, CardActions } from '@material-ui/core';
 import { Button, IconButton, TextField } from '@material-ui/core';
 import { Dialog } from '@material-ui/core';
-import { Box, Paper, Typography, Checkbox, Radio, Avatar, Snackbar } from '@material-ui/core';
+import { Backdrop, Box, Paper, Typography, Checkbox, Radio, Avatar, Snackbar } from '@material-ui/core';
 import { Menu, MenuList, MenuItem } from '@material-ui/core';
 
 import ExpandMoreIcon from '@material-ui/icons/ExpandMore';
@@ -119,7 +120,17 @@ const useStyles = makeStyles(theme => ({
   }
 }));
 
-export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, listValues, onSave, onClose }) => {
+export default ({ fact: initialFact, factName, defaultValue: initialDefaultValue, prompt, pClient, qualifiers: initialQualifiers, listValues: initialListValues, onSave, onClose }) => {
+
+  const [reloadedActivity, setReloadedActivity] = React.useState(null);
+  const fact = reloadedActivity ? reloadedActivity.activityRec : initialFact;
+  const defaultValue = reloadedActivity ? reloadedActivity.activityRec.default_object : initialDefaultValue;
+  const qualifiers = reloadedActivity ? reloadedActivity.qualifiers : initialQualifiers;
+  const listValues = reloadedActivity ? reloadedActivity.rows : initialListValues;
+  const capturedDates = React.useRef({});
+  const reloadSnapshot = React.useRef(null);
+  const reloadRecovery = React.useRef(null);
+  const reloadInProgress = React.useRef(false);
 
   let user_fontSize = AVADefaults({ fontSize: 'get' });
 
@@ -281,13 +292,14 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
         let fDate = makeDate(this_foreignKey);
         let dName = ([' ', ' ', ' '].concat(this_requestName.split(' ').slice(-3)).concat(fDate.error ? [] : ((fDate.absolute).split(','))));
         localData_maxDName = Math.max((localData_maxDName || 0), dName.length);
-        let rowDetails = await buildDisplayRows(listValues, defaultObj, qualifiers);
+        let rowDetails = await buildDisplayRows(listValues, defaultObj, qualifiers, fact.value_sources, state.session);
         rowDetails = await resolveRowDisplayVariables(rowDetails);
         for (let r = 0; r < rowDetails.length; r++) {
           rowDetails[r].version = 1;
           if (rowDetails[r].checkbox && rowDetails[r].observationKey && !rowDetails[r].qualData) {
-            let qualResponse = await buildQualifiers(rowDetails[r].observationKey);
+            let qualResponse = await buildQualifiers(rowDetails[r].observationKey, state.session, defaultObj);
             if (qualResponse.dbError) {
+              if (reloadSnapshot.current) { throw new Error('Unable to load observation options.'); }
               alertQualifierLoadError();
             }
             if (Object.keys(qualResponse.selections).length > 0) {
@@ -345,13 +357,14 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
           let fDate = makeDate(this_foreignKey);
           let dName = ([' ', ' ', ' '].concat(this_requestName.split(' ').slice(-3)).concat(fDate.error ? [] : ((fDate.absolute).split(/,\s*/))));
           localData_maxDName = Math.max((localData_maxDName || 0), dName.length);
-          let rowDetails = await buildDisplayRows(defaultValue.activities[a].activityRec.valid_values_list, defaultsToUse, qualifiers);
+          let rowDetails = await buildDisplayRows(defaultValue.activities[a].activityRec.valid_values_list, defaultsToUse, qualifiers, defaultValue.activities[a].activityRec.value_sources, state.session);
           rowDetails = await resolveRowDisplayVariables(rowDetails);
           for (let r = 0; r < rowDetails.length; r++) {
             rowDetails[r].version = 1;
             if (rowDetails[r].checkbox && rowDetails[r].observationKey && !rowDetails[r].qualData) {
-              let qualResponse = await buildQualifiers(rowDetails[r].observationKey);
+              let qualResponse = await buildQualifiers(rowDetails[r].observationKey, state.session, defaultsToUse);
               if (qualResponse.dbError) {
+                if (reloadSnapshot.current) { throw new Error('Unable to load observation options.'); }
                 alertQualifierLoadError();
               }
               if (Object.keys(qualResponse.selections).length > 0) {
@@ -392,7 +405,23 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
     //    2. pre-assigned - a peopleList will be passed in the defaultValue.peopleList
     //    3. default - if neither of the above, use the current session.patient_id
 
-    if (defaultValue.peopleList && defaultValue.peopleList.peopleList && (defaultValue.peopleList.peopleList.length > 0)) {
+    if (reloadSnapshot.current) {
+      const personIds = [...new Set(reloadSnapshot.current.map(column => column.person_id))];
+      for (let personId of personIds) {
+        await addColumns(personId);
+      }
+      reactData.columnList.forEach((column, index) => {
+        const old = reloadSnapshot.current[index];
+        if (old && old.person_id === column.person_id && old.activity_key === column.activity_key) {
+          preserveCapturedDateRows(old.rowDetails, column.rowDetails);
+          column.columnActivated = old.columnActivated;
+        }
+        column.rowDetails.forEach(row => { row.version = Date.now(); });
+      });
+      reloadSnapshot.current = null;
+      reloadRecovery.current = null;
+    }
+    else if (defaultValue.peopleList && defaultValue.peopleList.peopleList && (defaultValue.peopleList.peopleList.length > 0)) {
       for (let p = 0; p < defaultValue.peopleList.peopleList.length; p++) {
         await addColumns(defaultValue.peopleList.peopleList[p].person_id);
       }
@@ -408,6 +437,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
 
     updateReactData({
       initialLoadComplete: true,
+      capturedDateLoading: false,
       columnList: reactData.columnList,
       titleName: reactData.titleName
     }, true);
@@ -491,7 +521,31 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
       await initialLoad();
     }
     if (!reactData.initialLoadComplete) {
-      initialize();
+      initialize().catch(error => {
+        console.error('Unable to initialize the observation form:', error);
+        const recovery = reloadRecovery.current;
+        if (recovery) {
+          reloadSnapshot.current = null;
+          reloadRecovery.current = null;
+          capturedDates.current = recovery.capturedDates;
+          updateReactData({
+            columnList: recovery.columnList,
+            defaultColumns: recovery.defaultColumns,
+            titleName: recovery.titleName,
+            maxDName: recovery.maxDName,
+            initialLoadComplete: true,
+            capturedDateLoading: false,
+            alert: {
+              severity: 'error',
+              title: 'Unable to change date',
+              message: 'The date could not be changed. Your previous selection has been restored.',
+              persist: true
+            }
+          }, false);
+          setReloadedActivity(recovery.activity);
+          setForceRedisplay(value => !value);
+        }
+      });
       start();  // idle timer
     }
   }, [defaultValue]);  // eslint-disable-line react-hooks/exhaustive-deps
@@ -670,6 +724,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
 
   const handleChangeTextField = (vText, columnNumber, rowNumber) => {
     reactData.columnList[columnNumber].columnActivated = true;
+    reactData.columnList[columnNumber].rowDetails[rowNumber].userEdited = true;
     if (!reactData.columnList[columnNumber].rowDetails[rowNumber].hasOwnProperty('textValue')) {
       reactData.columnList[columnNumber].rowDetails[rowNumber].textValue = '';
     }
@@ -872,6 +927,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
           reactData.columnList[c].rowDetails.forEach((checkRow, r) => {
             if (checkRow.location_line) {
               reactData.columnList[c].rowDetails[r].textValue = winnerList[0].option[0].location || '';
+              reactData.columnList[c].rowDetails[r].userEdited = true;
             }
           });
         }
@@ -894,10 +950,12 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
           reactData.columnList[c].rowDetails.forEach((checkRow, r) => {
             if (checkRow.location_line) {
               reactData.columnList[c].rowDetails[r].textValue = winnerList[0].option[0].location || '';
+              reactData.columnList[c].rowDetails[r].userEdited = true;
             }
           });
         }
         reactData.columnList[c].rowDetails[rowNumber].textValue = titleCase(vText);
+        reactData.columnList[c].rowDetails[rowNumber].userEdited = true;
       });
       return;
     }
@@ -942,6 +1000,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
       });
       if (rowNumber >= 0) {
         reactData.columnList[columnNumber].rowDetails[rowNumber].textValue = vText;
+        reactData.columnList[columnNumber].rowDetails[rowNumber].userEdited = true;
       }
     });
     return;
@@ -953,8 +1012,101 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
     return !!rowData.qualSelections[pOption][pSelection];
   }
 
+  function isCapturedDateRow(row) {
+    return (fact.capturedDateExpressions || []).some(expression => expression.row === row.text);
+  }
+
+  async function updateCapturedDate(rowNumber, previousRow) {
+    const expressions = fact.capturedDateExpressions || [];
+    const changedRow = reactData.columnList[selectedColumn].rowDetails[rowNumber];
+    if (!expressions.some(expression => expression.row === changedRow.text)) { return; }
+    if (reloadInProgress.current) { return; }
+
+    try {
+      const nextDates = {};
+      expressions.forEach(expression => {
+        const row = reactData.columnList[selectedColumn].rowDetails.find(item => item.text === expression.row);
+        nextDates[capturedDateKey(expression)] = selectedCapturedDate(row, expression.qualifier);
+      });
+      let dateChanged = false;
+      for (let expression of expressions) {
+        const ymdExpression = { ...expression, format: 'ymd' };
+        const nextYmd = await resolveCapturedDate(ymdExpression, nextDates, state.session);
+        const currentYmd = await resolveCapturedDate(ymdExpression, capturedDates.current, state.session);
+        if (nextYmd !== currentYmd) {
+          dateChanged = true;
+          break;
+        }
+      }
+
+      let updatedActivity;
+      if (dateChanged) {
+        reloadInProgress.current = true;
+        updateReactData({ capturedDateLoading: true }, true);
+        updatedActivity = await getActivityDetail(
+          { activity_rec: deepCopy(fact.capturedDateSource) },
+          state,
+          nextDates,
+          { throwOnError: true }
+        );
+        updatedActivity.activityRec.activity_key = fact.activity_key;
+      }
+
+      const previousColumns = deepCopy(reactData.columnList);
+      previousColumns[selectedColumn].rowDetails[rowNumber] = previousRow;
+      reactData.columnList.forEach((column, columnIndex) => {
+        if (columnIndex === selectedColumn) { return; }
+        const target = column.rowDetails.find(row => row.text === changedRow.text && row.sourceId === changedRow.sourceId);
+        if (target) {
+          target.isChecked = changedRow.isChecked;
+          target.isExpanded = changedRow.isExpanded;
+          target.qualSelections = deepCopy(changedRow.qualSelections);
+          target.qualData = deepCopy(changedRow.qualData);
+          target.userEdited = true;
+          target.version = (target.version || 0) + 1;
+        }
+      });
+      if (updatedActivity) {
+        reloadRecovery.current = {
+          activity: reloadedActivity,
+          capturedDates: capturedDates.current,
+          columnList: previousColumns,
+          defaultColumns: reactData.defaultColumns,
+          titleName: deepCopy(reactData.titleName),
+          maxDName: reactData.maxDName
+        };
+        reloadSnapshot.current = deepCopy(reactData.columnList);
+        capturedDates.current = nextDates;
+        updateReactData({ initialLoadComplete: false, capturedDateLoading: true }, false);
+        setReloadedActivity(updatedActivity);
+      }
+      else {
+        capturedDates.current = nextDates;
+        updateReactData({ columnList: reactData.columnList }, true);
+      }
+    }
+    catch (error) {
+      console.error('Unable to reload activity for the selected date:', error);
+      reactData.columnList[selectedColumn].rowDetails[rowNumber] = previousRow;
+      updateReactData({
+        capturedDateLoading: false,
+        alert: {
+          severity: 'error',
+          title: 'Unable to change date',
+          message: 'The date could not be changed. Your previous selection has been restored.',
+          persist: true
+        }
+      }, true);
+    }
+    finally {
+      reloadInProgress.current = false;
+    }
+  }
+
   async function itemSelected(columnNumber, rowNumber) {
     let this_row = reactData.columnList[columnNumber].rowDetails[rowNumber];
+    const previousRow = deepCopy(this_row);
+    this_row.userEdited = true;
     this_row.isChecked = !this_row.isChecked;
     this_row.isExpanded = this_row.isChecked;
     if (isNaN(this_row.version)) {
@@ -965,7 +1117,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
     }
     if (this_row.isChecked && this_row.observationKey && !this_row.qualData) {
       // let [myQualSelections, myQualData] = await buildQualifiers(this_row.observationKey);
-      let qualResponse = await buildQualifiers(this_row.observationKey);
+      let qualResponse = await buildQualifiers(this_row.observationKey, state.session, reactData.columnList[columnNumber].defaultValues);
       if (qualResponse.dbError) {
         alertQualifierLoadError();
       }
@@ -981,7 +1133,8 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
     }
     reactData.columnList[columnNumber].columnActivated = true;
     reactData.columnList[columnNumber].rowDetails[rowNumber] = this_row;
-    updateReactData({ columnList: reactData.columnList }, true);
+    updateReactData({ columnList: reactData.columnList }, columnNumber !== selectedColumn || !isCapturedDateRow(this_row));
+    if (columnNumber === selectedColumn) { await updateCapturedDate(rowNumber, previousRow); }
   }
 
   function getQualTextValue(rowData, qOpt, qChoice) {
@@ -1004,6 +1157,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
     if (optionAt < 0) {
       return;
     }
+    rowData.userEdited = true;
     if (isNaN(rowData.version)) {
       rowData.version = new Date().getTime();
     }
@@ -1335,10 +1489,11 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
       });
       if (rowNumber > -1) {
         this_column.rowDetails[rowNumber].isChecked = true;
+        this_column.rowDetails[rowNumber].userEdited = true;
         this_column.rowDetails[rowNumber].isExpanded = true;
         this_column.rowDetails[rowNumber].version = new Date().getTime();
         if (this_column.rowDetails[rowNumber].observationKey && !this_column.rowDetails[rowNumber].qualData) {
-          let qualResponse = await buildQualifiers(this_column.rowDetails[rowNumber].observationKey);
+          let qualResponse = await buildQualifiers(this_column.rowDetails[rowNumber].observationKey, state.session, this_column.defaultValues);
           if (qualResponse.dbError) {
             alertQualifierLoadError();
           }
@@ -1356,7 +1511,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
           && (existingRequest.requestToUse.current_request.options.hasOwnProperty(selection))) {
           if (!this_column.rowDetails[rowNumber].qualData) {
             // [this_column.rowDetails[rowNumber].defaultSelections, this_column.rowDetails[rowNumber].qualData] = await buildQualifiers(this_column.rowDetails[rowNumber].observationKey);
-            let qualResponse = await buildQualifiers(this_column.rowDetails[rowNumber].observationKey);
+            let qualResponse = await buildQualifiers(this_column.rowDetails[rowNumber].observationKey, state.session, this_column.defaultValues);
             if (qualResponse.dbError) {
               alertQualifierLoadError();
             }
@@ -1369,6 +1524,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
         if ((existingRequest.requestToUse?.current_request.hasOwnProperty('textInput'))
           && (existingRequest.requestToUse?.current_request?.options?.hasOwnProperty(selection))) {
           this_column.rowDetails[rowNumber].textValue = deepCopy(existingRequest.requestToUse.current_request.textInput[selection]);
+          this_column.rowDetails[rowNumber].userEdited = true;
         }
         if ((this_column.rowDetails[rowNumber].input === 'signature')
           && (existingRequest.requestToUse.current_request.hasOwnProperty('images') || existingRequest.requestToUse?.current_request.hasOwnProperty('image_location'))) {
@@ -1475,32 +1631,11 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
 
     async function orderWarning(pKey) {
       const showWarning = new Promise((resolve, reject) => {
-        let response = '';
-        const snackAction = (
-          <React-Fragment>
-            <Button className={AVAClass.AVAButton}
-              style={{ backgroundColor: 'green', color: 'white' }}
-              size='small'
-              onClick={() => { response = 'use'; resolve(response); }}
-            >
-              Use the existing one
-            </Button>
-            <Button className={AVAClass.AVAButton}
-              style={{ backgroundColor: 'red', color: 'white' }}
-              size='small'
-              onClick={() => { response = 'delete'; resolve(response); }}
-            >
-              Delete the current one and replace it with a this one
-            </Button>
-            <Button className={AVAClass.AVAButton}
-              style={{ backgroundColor: 'blue', color: 'white' }}
-              size='small'
-              onClick={() => { response = 'keep'; resolve(response); }}
-            >
-              Keep this one and create another one, too
-            </Button>
-          </React-Fragment>
-        );
+        const snackAction = [
+          { text: 'Use the existing one', function: () => resolve('use'), style: { backgroundColor: 'green', color: 'white' }, size: 'small' },
+          { text: 'Delete the current one and replace it with a this one', function: () => resolve('delete'), style: { backgroundColor: 'red', color: 'white' }, size: 'small' },
+          { text: 'Keep this one and create another one, too', function: () => resolve('keep'), style: { backgroundColor: 'blue', color: 'white' }, size: 'small' }
+        ];
         let phrase = `${state.session.service_request_types[pKey.request_type]?.description || 'This'} already exists for ${pKey.requestor_name}`;
         if (pKey.foreign_key) {
           let fKdate = makeDate(pKey.foreign_key);
@@ -1519,6 +1654,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
         }, true);
       });
       let rValue = await showWarning;
+      if (reloadSnapshot.current) { updateReactData({ alert: false }, false); }
       return rValue;
     }
   };
@@ -1933,10 +2069,13 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
 
   return (
     <Dialog
-      open={(true || forceRedisplay) && reactData.initialLoadComplete}
+      open={(true || forceRedisplay) && (reactData.initialLoadComplete || !!reloadSnapshot.current)}
       p={2}
       fullScreen
     >
+      <Backdrop open={!!reactData.capturedDateLoading && !reactData.alert?.action} style={{ zIndex: 1500, color: 'white' }}>
+        <Typography>Loading the selected date...</Typography>
+      </Backdrop>
       { /* MAIN */}
 
       {(reactData.columnList && reactData.columnList.length > 0)
@@ -2211,7 +2350,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
                     }
                     className={!!this_item.error ? classes.backGroundRed : (this_item.isChecked ? classes.backGroundGreen : classes.backGroundNone)}
                     borderColor={!!this_item.error ? 'red' : (this_item.isChecked ? 'green' : 'lightgray')}
-                    key={`rowboxwrap_${selectedColumn}.${this_index}`}
+                    key={`rowboxwrap_${selectedColumn}.${this_index}-${this_item.version}-${!!this_item.error ? 'err' : 'ok'}`}
                     id={`rowboxwrap_${selectedColumn}.${this_index}-${this_item.version}-${!!this_item.error ? 'err' : 'ok'}`}
                   >
                     { /* Descriptive text - headers and info that is text only */}
@@ -2243,7 +2382,15 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
                     }
                     { /* Text prompt line for this row - headers don't have this */}
                     {this_item.input && !reactData.viewOnly &&
-                      <Card elevation={0} sx={this_item.style?.width ? {} : { maxWidth: 345 }} style={{ width: this_item.style?.width || '100%', maxWidth: '100%', boxSizing: 'border-box', padding: '4px', paddingBottom: '6px' }}>
+                      <Card elevation={0} sx={this_item.style?.width ? {} : { maxWidth: 345 }} style={{
+                        width: this_item.style?.width || '100%',
+                        maxWidth: '100%',
+                        boxSizing: 'border-box',
+                        paddingTop: this_item.isChecked ? '12px' : '4px',
+                        paddingRight: this_item.isChecked ? '12px' : '4px',
+                        paddingBottom: this_item.isChecked ? '12px' : '6px',
+                        paddingLeft: this_item.isChecked ? '12px' : '4px'
+                      }}>
                         <TextField
                           style={Object.assign({
                             paddingLeft: 0,
@@ -2329,6 +2476,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
                                               reactData.columnList[selectedColumn].rowDetails[this_index].qualData = [];
                                               reactData.columnList[selectedColumn].rowDetails[this_index].qualSelections = {};
                                               reactData.columnList[selectedColumn].rowDetails[this_index].textValue = opt.dName;
+                                              reactData.columnList[selectedColumn].rowDetails[this_index].userEdited = true;
                                               reactData.columnList[selectedColumn].rowDetails[this_index].version++;
                                               reactData.columnList[selectedColumn].person_id = opt.person_id;
                                               reactData.columnList[selectedColumn].display_name = opt.dName;
@@ -2337,11 +2485,12 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
                                               reactData.columnList[selectedColumn].rowDetails.forEach((checkRow, r) => {
                                                 if (checkRow.location_line) {
                                                   reactData.columnList[selectedColumn].rowDetails[r].textValue = opt.location;
+                                                  reactData.columnList[selectedColumn].rowDetails[r].userEdited = true;
                                                 }
                                               });
                                               updateReactData({
                                                 columnList: reactData.columnList
-                                              }, true);
+                                              }, !isCapturedDateRow(reactData.columnList[selectedColumn].rowDetails[this_index]));
                                             }}
                                             checked={false}
                                           />
@@ -2573,11 +2722,13 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
                                                     className={classes.radioButton}
                                                     size="small"
                                                     onClick={() => {
+                                                      const previousRow = deepCopy(reactData.columnList[selectedColumn].rowDetails[this_index]);
                                                       optSelected(reactData.columnList[selectedColumn].rowDetails[this_index], qR.title, opt.display);
                                                       reactData.columnList[selectedColumn].columnActivated = true;
                                                       updateReactData({
                                                         columnList: reactData.columnList
                                                       }, true);
+                                                      void updateCapturedDate(this_index, previousRow);
                                                     }}
                                                     checked={isQualChecked(reactData.columnList[selectedColumn].rowDetails[this_index], qR.title, opt.display)}
                                                   />
@@ -2600,10 +2751,12 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
                                                     size="small"
                                                     checked={isQualChecked(reactData.columnList[selectedColumn].rowDetails[this_index], qR.title, opt.display)}
                                                     onClick={() => {
+                                                      const previousRow = deepCopy(reactData.columnList[selectedColumn].rowDetails[this_index]);
                                                       // Pure toggle — no text argument so optSelected treats it as boolean toggle
                                                       optSelected(reactData.columnList[selectedColumn].rowDetails[this_index], qR.title, opt.display);
                                                       reactData.columnList[selectedColumn].columnActivated = true;
-                                                      updateReactData({ columnList: reactData.columnList }, true);
+                                                      updateReactData({ columnList: reactData.columnList }, !isCapturedDateRow(reactData.columnList[selectedColumn].rowDetails[this_index]));
+                                                      void updateCapturedDate(this_index, previousRow);
                                                     }}
                                                   />
                                                 }
@@ -2624,6 +2777,7 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
                                                       // side-effect that fires when onBlur triggers due to focus moving elsewhere
                                                       const text = event.target.value;
                                                       const rowData = reactData.columnList[selectedColumn].rowDetails[this_index];
+                                                      rowData.userEdited = true;
                                                       if (!rowData.qualSelections) { rowData.qualSelections = {}; }
                                                       if (!rowData.qualSelections[qR.title]) { rowData.qualSelections[qR.title] = {}; }
                                                       const currentVal = rowData.qualSelections[qR.title][opt.display];
@@ -3052,6 +3206,8 @@ export default ({ fact, factName, defaultValue, prompt, pClient, qualifiers, lis
                   <Button
                     key={`alert_button__${actionNdx}`}
                     className={AVAClass.AVAButton} color="inherit"
+                    style={this_action.style}
+                    size={this_action.size}
                     onClick={() => this_action.function()}
                   >
                     {this_action.text}
