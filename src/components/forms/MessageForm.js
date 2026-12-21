@@ -967,7 +967,12 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
         scheduledSendTime: null,
         showScheduleDialog: false,
         is_public: false,
+        newMessage_isPublic: false,
         is_reply: false,
+        replyCoreRecipients: [],
+        replyOtherRecipients: [],
+        selectedPeople_count: 0,
+        selectedPeople_list: [],
         alert: {
           severity: 'success',
           title: 'Your Message',
@@ -1992,8 +1997,18 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                                 <Typography
                                   style={AVATextStyle({ size: 1, bold: reactData.is_public, color: reactData.is_public ? 'red' : null, cursor: 'pointer' })}
                                   onClick={() => {
+                                    const newIsPublic = !reactData.is_public;
                                     updateReactData({
-                                      is_public: !reactData.is_public
+                                      is_public: newIsPublic,
+                                      // For a reply, checking/unchecking "Reply to the Group" must actually
+                                      // grow/shrink the real recipient set, not just the display label -
+                                      // otherwise "The Group" label would be shown while only the sender
+                                      // actually receives the message.
+                                      ...(reactData.is_reply ? {
+                                        newMessageRecipients: newIsPublic
+                                          ? [...(reactData.replyCoreRecipients || reactData.newMessageRecipients), ...(reactData.replyOtherRecipients || [])]
+                                          : (reactData.replyCoreRecipients || reactData.newMessageRecipients)
+                                      } : {})
                                     }, true);
                                   }}
                                 >
@@ -2003,8 +2018,22 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                             </Box>
                           </Box>
 
-                          {!reactData.is_reply &&
-                            <Box display='flex' flexDirection='row' alignItems='flex-end' gap={1} marginBottom={2} style={{ width: '100%' }}>
+                          {reactData.is_reply
+                            ? <Box key='subject-reply' display='flex' flexDirection='row' alignItems='flex-end' gap={1} marginTop={1} marginBottom={2} style={{ width: '100%' }}>
+                              <Typography
+                                style={AVATextStyle({ size: 0.82, opacity: 0.6, overflow: 'visible', margin: { bottom: 0.35, right: 0.5, left: 0.13 } })}
+                              >
+                                {'Subject'}
+                              </Typography>
+                              <TextField
+                                id='Message_subject_reply'
+                                autoComplete='off'
+                                style={{ ...AVATextStyle({ size: 1.2, bold: true, margin: { right: 1.5 } }), flexGrow: 1, minWidth: 0, width: 'auto' }}
+                                InputProps={{ readOnly: true }}
+                                value={`${reactData.is_public ? '(Reply all)' : '(Reply)'} ${reactData.newMessageSubject || ''}`}
+                              />
+                            </Box>
+                            : <Box key='subject-new' display='flex' flexDirection='row' alignItems='flex-end' gap={1} marginTop={1} marginBottom={2} style={{ width: '100%' }}>
                               <Typography
                                 style={AVATextStyle({ size: 0.82, opacity: 0.6, overflow: 'visible', margin: { bottom: 0.35, right: 0.5, left: 0.13 } })}
                               >
@@ -2038,7 +2067,7 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                       {!reactData.html_message &&
                         <>
                           <Typography
-                            style={AVATextStyle({ size: 0.82, opacity: 0.6, margin: { left: 0.1, bottom: 0.3, top: (reactData.is_reply ? 1.5 : 0) } })}
+                            style={AVATextStyle({ size: 0.82, opacity: 0.6, margin: { left: 0.1, bottom: 0.3, top: 0 } })}
                           >
                             {'Message Text'}
                           </Typography>
@@ -2494,6 +2523,9 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                                 newMessageMode: false,
                                 is_reply: false,
                                 is_public: false,
+                                newMessage_isPublic: false,
+                                replyCoreRecipients: [],
+                                replyOtherRecipients: [],
                                 scheduledSend: false,
                                 scheduledSendTime: null,
                                 showScheduleDialog: false,
@@ -2724,15 +2756,24 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                                                   }
                                                 }
                                               }
+                                              // Co-recipients of a public inbound message, kept separate so the
+                                              // "Reply to the Group" checkbox can add/remove them from the real
+                                              // send target (not just the display label).
+                                              const replyOtherRecipients = (this_message.other_recipients || []).map((this_id, this_index) => (
+                                                { person_id: this_id, person_name: this_message.other_recipientNames[this_index] }
+                                              ));
+                                              const initialIsPublic = (reactData.threads[this_thread].is_public ?? false);
                                               updateReactData({
-                                                newMessageRecipients,
+                                                newMessageRecipients: initialIsPublic ? [...newMessageRecipients, ...replyOtherRecipients] : newMessageRecipients,
+                                                replyCoreRecipients: newMessageRecipients,
+                                                replyOtherRecipients,
                                                 replyToList,
                                                 newMessageThread: this_message.thread_id || (this_message.composite_key ? this_message.composite_key.split('~')[0].replace('T:', '') : ''),
                                                 newMessageSubject: this_message.subject,
                                                 newMessageMode: true,
                                                 is_reply: true,
-                                                is_public: (reactData.threads[this_thread].is_public ?? false),
-                                                newMessage_isPublic: (reactData.threads[this_thread].is_public ?? false)
+                                                is_public: initialIsPublic,
+                                                newMessage_isPublic: initialIsPublic
                                               }, true);
                                             }}
                                           />
@@ -3158,6 +3199,12 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                           newUrgentMessage: false,
                           newMessageRecipients: [],
                           is_reply: false,
+                          is_public: false,
+                          newMessage_isPublic: false,
+                          replyCoreRecipients: [],
+                          replyOtherRecipients: [],
+                          selectedPeople_count: 0,
+                          selectedPeople_list: [],
                           replyToList: [],
                           newMessageThread: false,
                           scheduledSend: false,
@@ -3290,16 +3337,25 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                       }
                     }
                   }
+                  // Co-recipients of a public inbound message, kept separate so the
+                  // "Reply to the Group" checkbox can add/remove them from the real
+                  // send target (not just the display label).
+                  const replyOtherRecipients = (msg.other_recipients || []).map((this_id, this_index) => (
+                    { person_id: this_id, person_name: msg.other_recipientNames[this_index] }
+                  ));
+                  const initialIsPublic = (reactData.threads[thread].is_public ?? false);
                   updateReactData({
                     viewMessageDialog: false,
-                    newMessageRecipients,
+                    newMessageRecipients: initialIsPublic ? [...newMessageRecipients, ...replyOtherRecipients] : newMessageRecipients,
+                    replyCoreRecipients: newMessageRecipients,
+                    replyOtherRecipients,
                     replyToList,
                     newMessageThread: msg.thread_id || (msg.composite_key ? msg.composite_key.split('~')[0].replace('T:', '') : ''),
                     newMessageSubject: msg.subject,
                     newMessageMode: true,
                     is_reply: true,
-                    is_public: (reactData.threads[thread].is_public ?? false),
-                    newMessage_isPublic: (reactData.threads[thread].is_public ?? false)
+                    is_public: initialIsPublic,
+                    newMessage_isPublic: initialIsPublic
                   }, true);
                 }
                 : null
