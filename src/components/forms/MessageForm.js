@@ -1364,11 +1364,12 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
           // to .get() the delivery record and populate `result` with opened/replied text.
           if (my_id && my_id !== '*any') {
             const deliveryMethod = standardizeMethod(this_deliveryRec.deliver_method || 'AVA');
+            const recipientName = this_deliveryRec.deliver_to === my_id
+              ? (reactData.myName || this_deliveryRec.deliver_to)
+              : (String((await makeName(this_deliveryRec.deliver_to)) || '').trim() || this_deliveryRec.deliver_to);
             reactData.threads[this_deliveryRec.thread_id].messages[message_number].recipients.push({
               recipient_id: this_deliveryRec.deliver_to,
-              recipient_name: this_deliveryRec.deliver_to === my_id
-                ? (reactData.myName || this_deliveryRec.deliver_to)
-                : this_deliveryRec.deliver_to,
+              recipient_name: recipientName,
               wasHeld: false,
               methods: {
                 [deliveryMethod]: {
