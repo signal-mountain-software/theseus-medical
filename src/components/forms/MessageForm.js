@@ -292,6 +292,9 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     newMessageVMAlternative: false,
     newMessageVMAltText: '',
     newUrgentMessage: false,
+    replyToMessageText: '',
+    replyToMessageAuthor: '',
+    replyToMessageTime: null,
     scheduledSend: false,
     scheduledSendTime: null,
     showScheduleDialog: false,
@@ -971,6 +974,9 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
         is_reply: false,
         replyCoreRecipients: [],
         replyOtherRecipients: [],
+        replyToMessageText: '',
+        replyToMessageAuthor: '',
+        replyToMessageTime: null,
         selectedPeople_count: 0,
         selectedPeople_list: [],
         alert: {
@@ -2065,6 +2071,37 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                           </a>
                         ))}
                       </Box>
+                      {reactData.is_reply && reactData.replyToMessageText &&
+                        <Box
+                          key='replyToMessagePreview'
+                          display='flex'
+                          flexDirection='column'
+                          style={{ width: '100%' }}
+                          marginBottom={1}
+                        >
+                          <Typography
+                            style={AVATextStyle({ size: 0.82, opacity: 0.6, margin: { left: 0.1, bottom: 0.3, top: 0 } })}
+                          >
+                            {(() => {
+                              const timeStr = reactData.replyToMessageTime
+                                ? ` (${makeReadableTime(reactData.replyToMessageTime, state.session.client_timezone)})`
+                                : '';
+                              return reactData.replyToMessageAuthor
+                                ? `${reactData.replyToMessageAuthor} wrote${timeStr}:`
+                                : `Previous message${timeStr}:`;
+                            })()}
+                          </Typography>
+                          <Typography
+                            style={{
+                              ...AVATextStyle({ size: 0.82, opacity: 0.6, margin: { left: 0.1, bottom: 0.3 } }),
+                              whiteSpace: 'pre-wrap',
+                              overflowWrap: 'break-word'
+                            }}
+                          >
+                            {reactData.replyToMessageText}
+                          </Typography>
+                        </Box>
+                      }
                       {!reactData.html_message &&
                         <>
                           <Typography
@@ -2527,6 +2564,9 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                                 newMessage_isPublic: false,
                                 replyCoreRecipients: [],
                                 replyOtherRecipients: [],
+                                replyToMessageText: '',
+                                replyToMessageAuthor: '',
+                                replyToMessageTime: null,
                                 scheduledSend: false,
                                 scheduledSendTime: null,
                                 showScheduleDialog: false,
@@ -2774,7 +2814,10 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                                                 newMessageMode: true,
                                                 is_reply: true,
                                                 is_public: initialIsPublic,
-                                                newMessage_isPublic: initialIsPublic
+                                                newMessage_isPublic: initialIsPublic,
+                                                replyToMessageText: this_message.message_text,
+                                                replyToMessageAuthor: this_message.author_name,
+                                                replyToMessageTime: this_message.sent_time,
                                               }, true);
                                             }}
                                           />
@@ -3204,6 +3247,9 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                           newMessage_isPublic: false,
                           replyCoreRecipients: [],
                           replyOtherRecipients: [],
+                          replyToMessageText: '',
+                          replyToMessageAuthor: '',
+                          replyToMessageTime: null,
                           selectedPeople_count: 0,
                           selectedPeople_list: [],
                           replyToList: [],
@@ -3356,7 +3402,10 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                     newMessageMode: true,
                     is_reply: true,
                     is_public: initialIsPublic,
-                    newMessage_isPublic: initialIsPublic
+                    newMessage_isPublic: initialIsPublic,
+                    replyToMessageText: msg.message_text,
+                    replyToMessageAuthor: msg.author_name,
+                    replyToMessageTime: msg.sent_time,
                   }, true);
                 }
                 : null
