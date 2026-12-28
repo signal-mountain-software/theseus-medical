@@ -896,11 +896,13 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
       await submitPostOfficeSubmission(submission);
       const nowTime = new Date().getTime();
       if (submission.records.length === 1) {
-        reactData.threads[reactData.newMessageThread] = {
-          last_update: nowTime,
-          delete_flag: false,
-          messages: [
-            {
+        // Replying (as opposed to starting a brand new thread) means reactData.newMessageThread
+        // is already an existing thread_id with its own history and is_public flag - build the
+        // new message, then merge it into that existing thread rather than replacing the thread
+        // wholesale, which would otherwise wipe out prior messages and silently reset is_public
+        // to undefined/false until the next refresh (hiding "Reply to the Group" in the meantime).
+        const existingThread = reactData.threads[reactData.newMessageThread];
+        const newThreadMessage = {
               message_text: PostOfficeRec.Item.message_text,
               html_message_text: PostOfficeRec.Item.html_message_text || PostOfficeRec.Item.message_text,
               subject: PostOfficeRec.Item.subject,
@@ -942,10 +944,22 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
               other_recipients: [],   // these are IDs of people who - on an inbound message to me - also received the same message
               other_recipientNames: [],   // these are NamesIDs of people who - on an inbound message to me - also received the same message
               is_public: reactData.is_public
-            }
-          ]
         };
-        reactData.sorted_threads.unshift(reactData.newMessageThread);
+        if (existingThread) {
+          existingThread.messages.push(newThreadMessage);
+          existingThread.last_update = nowTime;
+          // is_public is sticky once true - a thread already known to be public can't become
+          // private retroactively just because this particular reply wasn't marked public.
+          existingThread.is_public = existingThread.is_public || reactData.is_public;
+        } else {
+          reactData.threads[reactData.newMessageThread] = {
+            last_update: nowTime,
+            delete_flag: false,
+            is_public: reactData.is_public,
+            messages: [newThreadMessage]
+          };
+          reactData.sorted_threads.unshift(reactData.newMessageThread);
+        }
       }
       const recipientMessageText = `${listFromArray(((reactData.newMessageRecipients.length > 0)
         ? reactData.newMessageRecipients
@@ -1999,8 +2013,13 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                               alignItems={'flex-end'}
                               justifyContent={'center'}
                             >
-                              {/* Show public/private checkbox when multiple recipients, otherwise show Add Reply To */}
-                              {((reactData.selectedPeople_count > 1) || (reactData.newMessage_isPublic)) &&
+                              {/* Show public/private checkbox when multiple recipients, otherwise show Add Reply To.
+                                  A group recipient (r.group_id) always counts as "multiple" even if
+                                  selectedPeople_count is only 1 - selectedPeople_count reflects the number of
+                                  selected entries, not each group's actual (and potentially changing) membership. */}
+                              {((reactData.selectedPeople_count > 1)
+                                || (reactData.newMessage_isPublic)
+                                || (reactData.newMessageRecipients || []).some(r => r.group_id)) &&
                                 <Typography
                                   style={AVATextStyle({ size: 1, bold: reactData.is_public, color: reactData.is_public ? 'red' : null, cursor: 'pointer' })}
                                   onClick={() => {
@@ -2019,7 +2038,7 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                                     }, true);
                                   }}
                                 >
-                                  {`${reactData.is_reply ? 'Reply to the Group' : 'Replies Visible to All'} ${(reactData.is_public) ? '☑' : '☐'}`}
+                                  {`${reactData.is_reply ? 'Reply to the Group' : 'This is a Group Chat'} ${(reactData.is_public) ? '☑' : '☐'}`}
                                 </Typography>
                               }
                             </Box>
