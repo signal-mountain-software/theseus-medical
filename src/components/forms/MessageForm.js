@@ -805,6 +805,7 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
       scheduledSend: false,
       scheduledSendTime: null,
       showScheduleDialog: false,
+      discardPending: false,
     }, true);
   }
 
@@ -2387,15 +2388,13 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                           {reactData.discardPending &&
                             <AVAConfirm
                               promptText={'Discard this message? Your draft will be lost.'}
+                              cancelText={'Go Back'}
                               onCancel={() => {
                                 updateReactData({
                                   discardPending: false
                                 }, true);
                               }}
                               onConfirm={() => {
-                                updateReactData({
-                                  discardPending: false
-                                }, true);
                                 discardDraftMessage();
                               }}
                             >
