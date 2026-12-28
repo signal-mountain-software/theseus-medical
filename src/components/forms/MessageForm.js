@@ -780,6 +780,34 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     return;
   }
 
+  function discardDraftMessage() {
+    if (options && options.newMessage) {
+      onReset();
+      return;
+    }
+    updateReactData({
+      newMessageRecipients: [],
+      selectedPeople_count: 0,
+      newMessageSubject: '',
+      newMessageText: '',
+      attachments_to_send: [],
+      selectedPeople_list: [],
+      replyToList: [],
+      newMessageMode: false,
+      is_reply: false,
+      is_public: false,
+      newMessage_isPublic: false,
+      replyCoreRecipients: [],
+      replyOtherRecipients: [],
+      replyToMessageText: '',
+      replyToMessageAuthor: '',
+      replyToMessageTime: null,
+      scheduledSend: false,
+      scheduledSendTime: null,
+      showScheduleDialog: false,
+    }, true);
+  }
+
   async function sendMessage() {
     if (postingMessageRef.current) { return false; }
     postingMessageRef.current = true;
@@ -2277,69 +2305,102 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                           alignItems={'flex-end'}
                           justifyContent={'flex-start'}
                         >
-                          <Button
-                            className={AVAClass.AVAButton}
-                            style={((reactData.newMessageText.length > 0) && (reactData.newMessageRecipients.length > 0))
-                              ? { marginTop: '24px', backgroundColor: 'green', color: 'white' }
-                              : { marginTop: '24px', backgroundColor: 'white', color: 'green' }
-                            }
-                            size='small'
-                            disabled={reactData.postingMessage}
-                            onClick={async () => {
-                              const pendingMessageText = getPendingMessageText();
-                              if (pendingMessageText.length === 0) {
-                                updateReactData({
-                                  warning: true,
-                                  alert: {
-                                    severity: 'warning',
-                                    title: `Need Message Text`,
-                                    message: `There isn't anything to send!`,
-                                  }
-                                }, true);
-                              }
-                              else if (reactData.newMessageRecipients.length === 0) {
-                                updateReactData({
-                                  warning: true,
-                                  alert: {
-                                    severity: 'warning',
-                                    title: `Need Recipient(s)`,
-                                    message: `You didn't choose anyone to send this to!`,
-                                  }
-                                }, true);
-                              }
-                              else if (reactData.scheduledSend
-                                && (!reactData.scheduledSendTime || (makeDate(reactData.scheduledSendTime).date.getTime() <= new Date().getTime()))
-                              ) {
-                                updateReactData({
-                                  warning: true,
-                                  alert: {
-                                    severity: 'warning',
-                                    title: `Need a Delivery Time`,
-                                    message: `Choose a future date and time to schedule this message, or turn off scheduling.`,
-                                  }
-                                }, true);
-                              }
-                              else if (!reactData.warning) {
-                                if (pendingMessageText !== reactData.newMessageText) {
+                          <Box display='flex' flexDirection='row' alignItems='center'>
+                            <Button
+                              className={AVAClass.AVAButton}
+                              style={{ marginTop: '24px', marginRight: '16px', border: '0.75px solid darkred', color: 'darkred', backgroundColor: 'white' }}
+                              size='small'
+                              disabled={reactData.postingMessage}
+                              onClick={() => {
+                                if ((reactData.newMessageText.length > 0) || (reactData.newMessageRecipients.length > 0)) {
+                                  updateReactData({ discardPending: true }, true);
+                                }
+                                else {
+                                  discardDraftMessage();
+                                }
+                              }}
+                              startIcon={<CloseIcon className={classes.tightRight} size="small" />}
+                            >
+                              {'Cancel'}
+                            </Button>
+                            <Button
+                              className={AVAClass.AVAButton}
+                              style={{ marginTop: '24px', backgroundColor: 'green', color: 'white' }}
+                              size='small'
+                              disabled={reactData.postingMessage}
+                              onClick={async () => {
+                                const pendingMessageText = getPendingMessageText();
+                                if (pendingMessageText.length === 0) {
                                   updateReactData({
-                                    newMessageText: pendingMessageText
-                                  }, false);
+                                    warning: true,
+                                    alert: {
+                                      severity: 'warning',
+                                      title: `Need Message Text`,
+                                      message: `There isn't anything to send!`,
+                                    }
+                                  }, true);
                                 }
-                                const sendWasSuccessful = await sendMessage();
-                                if (sendWasSuccessful) {
-                                  if (options && options.newMessage) {
-                                    onReset();
+                                else if (reactData.newMessageRecipients.length === 0) {
+                                  updateReactData({
+                                    warning: true,
+                                    alert: {
+                                      severity: 'warning',
+                                      title: `Need Recipient(s)`,
+                                      message: `You didn't choose anyone to send this to!`,
+                                    }
+                                  }, true);
+                                }
+                                else if (reactData.scheduledSend
+                                  && (!reactData.scheduledSendTime || (makeDate(reactData.scheduledSendTime).date.getTime() <= new Date().getTime()))
+                                ) {
+                                  updateReactData({
+                                    warning: true,
+                                    alert: {
+                                      severity: 'warning',
+                                      title: `Need a Delivery Time`,
+                                      message: `Choose a future date and time to schedule this message, or turn off scheduling.`,
+                                    }
+                                  }, true);
+                                }
+                                else if (!reactData.warning) {
+                                  if (pendingMessageText !== reactData.newMessageText) {
+                                    updateReactData({
+                                      newMessageText: pendingMessageText
+                                    }, false);
                                   }
-                                  else {
-                                    await refreshMessages();
+                                  const sendWasSuccessful = await sendMessage();
+                                  if (sendWasSuccessful) {
+                                    if (options && options.newMessage) {
+                                      onReset();
+                                    }
+                                    else {
+                                      await refreshMessages();
+                                    }
                                   }
                                 }
-                              }
-                            }}
-                            startIcon={(reactData.scheduledSend ? <ScheduleIcon className={classes.tightRight} size="small" /> : <SendIcon className={classes.tightRight} size="small" />)}
-                          >
-                            {reactData.scheduledSend ? 'Schedule Send' : 'Send'}
-                          </Button>
+                              }}
+                              startIcon={(reactData.scheduledSend ? <ScheduleIcon className={classes.tightRight} size="small" /> : <SendIcon className={classes.tightRight} size="small" />)}
+                            >
+                              {reactData.scheduledSend ? 'Schedule Send' : 'Send'}
+                            </Button>
+                          </Box>
+                          {reactData.discardPending &&
+                            <AVAConfirm
+                              promptText={'Discard this message? Your draft will be lost.'}
+                              onCancel={() => {
+                                updateReactData({
+                                  discardPending: false
+                                }, true);
+                              }}
+                              onConfirm={() => {
+                                updateReactData({
+                                  discardPending: false
+                                }, true);
+                                discardDraftMessage();
+                              }}
+                            >
+                            </AVAConfirm>
+                          }
                           {reactData.showScheduleDialog &&
                             <Dialog open onClose={() => updateReactData({ showScheduleDialog: false }, true)} maxWidth='xs'>
                               <Box p={3} display='flex' flexDirection='column' style={{ gap: '16px', minWidth: '280px' }}>
@@ -2559,44 +2620,6 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                               <DescriptionIcon style={{ marginLeft: reactData.isSmall ? 0 : 6 }} fontSize='small' />
                             </Box>
                           }
-                          <Box
-                            display='flex'
-                            alignItems='center'
-                            justifyContent='flex-end'
-                            style={{ cursor: 'pointer' }}
-                            onClick={() => {
-                              if (options && options.newMessage) {
-                                onReset();
-                                return;
-                              }
-                              updateReactData({
-                                newMessageRecipients: [],
-                                selectedPeople_count: 0,
-                                newMessageSubject: '',
-                                newMessageText: '',
-                                attachments_to_send: [],
-                                selectedPeople_list: [],
-                                replyToList: [],
-                                newMessageMode: false,
-                                is_reply: false,
-                                is_public: false,
-                                newMessage_isPublic: false,
-                                replyCoreRecipients: [],
-                                replyOtherRecipients: [],
-                                replyToMessageText: '',
-                                replyToMessageAuthor: '',
-                                replyToMessageTime: null,
-                                scheduledSend: false,
-                                scheduledSendTime: null,
-                                showScheduleDialog: false,
-                              }, true);
-                            }}
-                          >
-                            <Typography style={withMobileTextCap(AVATextStyle({ size: 1 }))}>
-                              {reactData.isSmall ? 'Discard' : 'Discard Message'}
-                            </Typography>
-                            <CloseIcon style={{ marginLeft: reactData.isSmall ? 0 : 6 }} fontSize='small' />
-                          </Box>
                         </Box>
                       </Box>
                     </Box>
