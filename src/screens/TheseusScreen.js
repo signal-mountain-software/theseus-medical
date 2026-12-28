@@ -185,6 +185,12 @@ export default () => {
       if (cookies.AVAaction.subject) {
         messageOptions.subject = cookies.AVAaction.subject;
       }
+      if (cookies.AVAaction.reply_message_text) {
+        messageOptions.replyToMessageText = cookies.AVAaction.reply_message_text;
+        // The recipient of this reply is the original message's author.
+        messageOptions.replyToMessageAuthor = cookies.AVAaction.recipient_name;
+        messageOptions.replyToMessageTime = cookies.AVAaction.reply_sent_time;
+      }
       return (
         <MessageForm
           pPerson={cookies.AVAaction.sender}
