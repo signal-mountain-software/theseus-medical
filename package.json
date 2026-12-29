@@ -1,6 +1,6 @@
 {
   "name": "ava",
-  "version": "26.13.2",
+  "version": "26.14.0",
   "private": true,
   "scripts": {
     "start": "react-scripts --openssl-legacy-provider start",
