@@ -1502,6 +1502,10 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
         flagLabels.push('Carrier OK');
       }
       if (allResults.some(res => res.includes('machine') || res.includes('beep'))) { flagLabels.push('Machine'); }
+      if (allResults.some(res => res.startsWith('undeliverable'))) { flagLabels.push('Bounced'); }
+      if (allResults.some(res => res.startsWith('reported as spam'))) { flagLabels.push('Reported Spam'); }
+      if (allResults.some(res => res.startsWith('opted out'))) { flagLabels.push('Opted Out'); }
+      if (allResults.some(res => res.startsWith('auto-reply'))) { flagLabels.push('Auto-Reply'); }
       if (r.wasHeld) { flagLabels.push('Held'); }
       if (r.status_blocked) { flagLabels.push('Blocked'); }
       if (r.status_redirected) { flagLabels.push('Redirected'); }
@@ -1626,11 +1630,62 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     let alreadyOpened = false;
     for (let this_result of request.resultArray) {
       const clientTZ = state.session.client_timezone;
-      if (this_result.result.toLowerCase().startsWith('reply')) {
+      const lowerResult = this_result.result.toLowerCase();
+      if (lowerResult.startsWith('reply')) {
         return `Replied to ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
       }
-      else if (this_result.result.toLowerCase() === 'response') {
+      else if (lowerResult === 'response') {
         return `Call responded to with "${this_result.response}" ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      // Bounces/complaints/auto-replies are terminal-enough statuses that - like a reply - should
+      // always surface regardless of what other (e.g. stale "submitted"/"send") entries exist in
+      // the array; otherwise a genuine bounce can get silently masked by an earlier, now-outdated
+      // "successfully sent" value.
+      else if (lowerResult.startsWith('bounce')) {
+        const rawSubType = this_result.result.split('-')[1]?.trim().toLowerCase();
+        // AWS's own bounce taxonomy treats "General" (a Permanent bounce's catch-all/unspecified
+        // subtype) as meaning the recipient's address doesn't really exist, and "NoEmail" means SES
+        // couldn't even retrieve a recipient address from the bounce message - both are, in plain
+        // terms, a bad address. A bare "Transient"/"Permanent" (no finer subtype) shows up when our
+        // own MAILER-DAEMON parser couldn't extract AWS's finer category - in practice (e.g. a
+        // domain with a null MX that AWS's own send path doesn't pre-detect) that also just means
+        // the address can't actually receive mail, so we label it the same friendly way.
+        // "Suppressed"/"OnAccountSuppressionList" mean SES didn't even attempt delivery because the
+        // address was already on a suppression list (global or this account's) from an earlier
+        // bounce/complaint - distinct from a brand-new bad address, so it gets its own label.
+        const bounceLabels = {
+          general: 'Bad address',
+          noemail: 'Bad address',
+          transient: 'Bad address',
+          permanent: 'Bad address',
+          suppressed: 'On suppression list',
+          onaccountsuppressionlist: 'On suppression list',
+          ontenantsuppressionlist: 'On suppression list',
+          unsubscribedrecipient: 'Unsubscribed',
+          emailvalidationsuppressed: 'Suppressed (failed validation)',
+          mailboxfull: 'Mailbox full',
+          messagetoolarge: 'Message too large',
+          contentrejected: 'Content rejected',
+          attachmentrejected: 'Attachment rejected',
+          undetermined: 'Undetermined'
+        };
+        const friendlyLabel = rawSubType ? (bounceLabels[rawSubType] || sentenceCase(rawSubType)) : null;
+        return `Undeliverable${friendlyLabel ? ` (${friendlyLabel})` : ''} ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      else if (lowerResult.startsWith('reportedspam') || lowerResult === 'complaint') {
+        return `Reported as spam ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      // SMS delivery failures (AWS SNS only ever reports SUCCESS/FAILURE for a text) - render with
+      // the same "Undeliverable" wording as an e-Mail bounce so it picks up the same "Bounced" flag.
+      else if (lowerResult === 'undeliverable') {
+        const providerResponse = this_result.info && this_result.info.providerResponse;
+        return `Undeliverable${providerResponse ? ` (${providerResponse})` : ''} ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      else if (lowerResult === 'optout') {
+        return `Opted out ("STOP") ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      else if (lowerResult === 'autoreply') {
+        return `Auto-reply received ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
       }
       else if (!alreadyOpened) {
         if (this_result.result.toLowerCase() === 'open') {
