@@ -1477,6 +1477,9 @@ export default Component => props => {
         // show a quote preview even though this deep-link entry point skips loading thread history.
         reply_message_text: (URLmsg.message_text || null),
         reply_sent_time: (URLmsg.sent_time || null),
+        // Group Chat (public) threads are one ongoing conversation - MessageForm uses this to
+        // load the entire thread instead of just the single linked message.
+        is_public: (URLmsg.is_public ?? false),
       }), { path: '/' });
     }
     setAVAReady(true);
@@ -1642,6 +1645,9 @@ export default Component => props => {
             urlData.message_text = langContent.text;
           }
           urlData.sent_time = theseusMessageRec.Item.created_time;
+          // Lets MessageForm tell a Group Chat deep link (where the whole thread is the
+          // conversation) apart from a private 1:1 reply (where the single linked message is).
+          urlData.is_public = theseusMessageRec.Item.is_public ?? false;
         }
       }
     }

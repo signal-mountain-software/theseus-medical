@@ -1989,41 +1989,103 @@ export default function MessageMonitorV3({ defaults = {}, onClose = () => { } })
                     return bTime - aTime;
                 })[0];
 
-            const receiverIds = normalizeReceivers(selectedDelivery)
-                .map((receiverId) => String(receiverId || '').trim().toLowerCase())
-                .filter(Boolean);
-            const hasAutoCcReceiver = receiverIds.some((receiverId) => {
-                const receiverPerson = accessListByPersonId.get(receiverId);
-                if (!receiverPerson) {
-                    return false;
+            const computeDerivedFlagsForDelivery = (deliveryRecord) => {
+                const receiverIds = normalizeReceivers(deliveryRecord)
+                    .map((receiverId) => String(receiverId || '').trim().toLowerCase())
+                    .filter(Boolean);
+                const hasAutoCcReceiver = receiverIds.some((receiverId) => {
+                    const receiverPerson = accessListByPersonId.get(receiverId);
+                    if (!receiverPerson) {
+                        return false;
+                    }
+
+                    const preferredMethod = String(receiverPerson?.preferred_method || '').trim().toLowerCase();
+                    const preferredMethods = Array.isArray(receiverPerson?.preferred_methods)
+                        ? receiverPerson.preferred_methods
+                            .map((methodValue) => String(methodValue || '').trim().toLowerCase())
+                            .filter(Boolean)
+                        : [];
+
+                    return (preferredMethod === 'family_primary') || preferredMethods.includes('family_primary');
+                });
+
+                return {
+                    ...getResultFlags(deliveryRecord),
+                    ...getRecipientFlags(deliveryRecord),
+                    auto_cc: hasAutoCcReceiver
+                };
+            };
+
+            // The access_token only identifies the single delivery record for the recipient who
+            // tapped the link. Fetch the sibling delivery records for the same message (other
+            // recipients of this thread/sequence) so the full recipient list can be shown.
+            const selectedIdentityKey = getMessageIdentityKey(selectedDelivery);
+            const siblingThreadId = String(selectedDelivery?.thread_id || '').trim();
+            let siblingDeliveryItems = [selectedDelivery];
+
+            if (siblingThreadId) {
+                try {
+                    const siblingItems = [];
+                    let siblingLastKey;
+                    let siblingPageGuard = 0;
+
+                    do {
+                        const siblingResponse = await dbClient
+                            .query({
+                                TableName: 'TheseusMessages',
+                                KeyConditionExpression: 'thread_id = :threadId',
+                                FilterExpression: 'record_type = :recordType',
+                                ExpressionAttributeValues: {
+                                    ':threadId': siblingThreadId,
+                                    ':recordType': 'delivery'
+                                },
+                                ExclusiveStartKey: siblingLastKey,
+                                Limit: 25
+                            })
+                            .promise();
+
+                        if (Array.isArray(siblingResponse?.Items) && siblingResponse.Items.length > 0) {
+                            siblingItems.push(...siblingResponse.Items);
+                        }
+
+                        siblingLastKey = siblingResponse?.LastEvaluatedKey;
+                        siblingPageGuard++;
+                    } while (siblingLastKey && (siblingPageGuard < 20));
+
+                    const matchingSiblings = siblingItems.filter((item) => (
+                        getMessageIdentityKey(item) === selectedIdentityKey
+                    ));
+
+                    if (matchingSiblings.length > 0) {
+                        siblingDeliveryItems = matchingSiblings;
+                    }
                 }
+                catch (siblingError) {
+                    // If the sibling lookup fails, fall back to showing only the anchor delivery
+                    // record rather than failing the whole single-delivery view.
+                    siblingDeliveryItems = [selectedDelivery];
+                }
+            }
 
-                const preferredMethod = String(receiverPerson?.preferred_method || '').trim().toLowerCase();
-                const preferredMethods = Array.isArray(receiverPerson?.preferred_methods)
-                    ? receiverPerson.preferred_methods
-                        .map((methodValue) => String(methodValue || '').trim().toLowerCase())
-                        .filter(Boolean)
-                    : [];
+            const enrichedDeliveryItems = siblingDeliveryItems.map((deliveryRecord) => ({
+                ...deliveryRecord,
+                derived_flags: computeDerivedFlagsForDelivery(deliveryRecord)
+            }));
 
-                return (preferredMethod === 'family_primary') || preferredMethods.includes('family_primary');
-            });
+            const enrichedDelivery = enrichedDeliveryItems.find((item) => (
+                item.composite_key === selectedDelivery.composite_key
+            )) || enrichedDeliveryItems[0];
 
-            const derivedFlags = {
-                ...getResultFlags(selectedDelivery),
-                ...getRecipientFlags(selectedDelivery),
-                auto_cc: hasAutoCcReceiver
-            };
-
-            const enrichedDelivery = {
-                ...selectedDelivery,
-                derived_flags: derivedFlags
-            };
+            const combinedDerivedFlags = enrichedDeliveryItems.reduce(
+                (acc, item) => mergeDerivedFlags(acc, item.derived_flags || {}),
+                {}
+            );
 
             setSelectedMessage({
                 ...enrichedDelivery,
                 message_identity_key: getMessageIdentityKey(enrichedDelivery),
-                delivery_items: [enrichedDelivery],
-                derived_flags: derivedFlags
+                delivery_items: enrichedDeliveryItems,
+                derived_flags: combinedDerivedFlags
             });
             setHasSearchedOnce(true);
         }
@@ -2310,6 +2372,83 @@ export default function MessageMonitorV3({ defaults = {}, onClose = () => { } })
                 || selectedDeliveryItems.find((deliveryItem) => !!deliveryItem?.thread_id)?.thread_id
                 || ''
             ).trim();
+
+            // Group Chat (is_public) messages aren't a strict 1-to-1 back-and-forth exchange - a
+            // later message is simply the same author continuing to broadcast to the group, not a
+            // reply to a specific role-reversed message. So "Replying to" shows the thread's
+            // original (first) message instead of searching for a role-reversed exchange.
+            const isPublicMessage = selectedDeliveryItems.some((deliveryItem) => !!deliveryItem?.is_public)
+                || !!selectedMessage?.is_public;
+
+            if (!threadId) {
+                setReplyToContext({
+                    loading: false,
+                    errorText: 'Missing thread context for reply lookup.',
+                    message: null
+                });
+                return;
+            }
+
+            if (isPublicMessage) {
+                setReplyToContext({ loading: true, errorText: '', message: null });
+
+                try {
+                    const firstMessageLookupPageSize = 25;
+                    const firstMessageLookupMaxPages = 20;
+                    const selectedIdentityKey = getMessageIdentityKey(selectedMessage);
+                    let foundFirstMessage = null;
+                    let lastKey;
+                    let pageGuard = 0;
+
+                    do {
+                        const response = await dbClient
+                            .query({
+                                TableName: 'TheseusMessages',
+                                KeyConditionExpression: 'thread_id = :threadId',
+                                FilterExpression: 'record_type = :recordType',
+                                ExpressionAttributeValues: {
+                                    ':threadId': threadId,
+                                    ':recordType': 'delivery'
+                                },
+                                ExclusiveStartKey: lastKey,
+                                ScanIndexForward: true,
+                                Limit: firstMessageLookupPageSize
+                            })
+                            .promise();
+
+                        const candidateItems = Array.isArray(response?.Items) ? response.Items : [];
+                        foundFirstMessage = candidateItems.find((candidate) => {
+                            const candidateIdentityKey = getMessageIdentityKey(candidate);
+                            return !!candidateIdentityKey && (candidateIdentityKey !== selectedIdentityKey);
+                        }) || foundFirstMessage;
+
+                        lastKey = response?.LastEvaluatedKey;
+                        pageGuard++;
+                    } while (!foundFirstMessage && lastKey && (pageGuard < firstMessageLookupMaxPages));
+
+                    if (cancelled) {
+                        return;
+                    }
+
+                    setReplyToContext({
+                        loading: false,
+                        errorText: '',
+                        message: foundFirstMessage
+                    });
+                }
+                catch (error) {
+                    if (cancelled) {
+                        return;
+                    }
+                    setReplyToContext({
+                        loading: false,
+                        errorText: `Unable to load the thread's first message: ${error?.message || error}`,
+                        message: null
+                    });
+                }
+                return;
+            }
+
             const senderId = String(selectedMessage?.sent_from || '').trim();
             const targetDeliverTo = String(
                 selectedMessage?.deliver_to
@@ -2326,7 +2465,7 @@ export default function MessageMonitorV3({ defaults = {}, onClose = () => { } })
                 return Number.isNaN(asDate) ? 0 : asDate;
             })();
 
-            if (!threadId || !senderId || !targetDeliverTo || !targetMessageTime) {
+            if (!senderId || !targetDeliverTo || !targetMessageTime) {
                 setReplyToContext({
                     loading: false,
                     errorText: 'Missing thread context for reply lookup.',

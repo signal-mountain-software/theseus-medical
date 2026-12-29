@@ -274,7 +274,7 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     inOut_filter: (options && options.inOut_filter) || false,
     isSmall: (window.window.innerWidth < 800),
     isTiny: (window.window.innerWidth < 500),
-    is_public: false,
+    is_public: ((options && options.newMessage && options.newMessageThread && options.is_public) ? true : false),
     is_reply: ((options && options.newMessage && options.newMessageThread) ? true : false),
     lastActiveTime: new Date(),
     lastReloadTime: 0,
@@ -291,6 +291,7 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     newMessageThread: ((options && options.newMessage && options.newMessageThread) ? options.newMessageThread : false),
     newMessageVMAlternative: false,
     newMessageVMAltText: '',
+    newMessage_isPublic: ((options && options.newMessage && options.newMessageThread && options.is_public) ? true : false),
     newUrgentMessage: false,
     replyToMessageText: ((options && options.newMessage && options.replyToMessageText) ? options.replyToMessageText : ''),
     replyToMessageAuthor: ((options && options.newMessage && options.replyToMessageAuthor) ? options.replyToMessageAuthor : ''),
@@ -1527,6 +1528,50 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     }
   }
 
+  // Builds the reactData fields that put MessageForm into "replying to this_message" mode -
+  // shared by the Reply icon (tapped from the full history), the message-detail dialog's Reply
+  // action, and the Group Chat deep-link entry point (so deep links land in exactly the same
+  // state a user would reach by tapping Reply themselves).
+  async function buildReplyStateFromMessage(this_message, this_thread) {
+    let newMessageRecipients = [];
+    let replyToList = [];
+    if (this_message.inOut === 'held') {
+      newMessageRecipients.push({ person_id: this_message.author_id, person_name: this_message.author_name });
+    }
+    else {
+      for (const this_person of this_message.partner_id) {
+        newMessageRecipients.push({ person_id: this_person, person_name: await makeName(this_person) });
+      }
+      if (this_message.reply_to && (this_message.reply_to.length > 0)) {
+        for (const this_recipient of this_message.reply_to) {
+          replyToList.push({ person_id: this_recipient, person_name: await makeName(this_recipient) });
+        }
+      }
+    }
+    // Co-recipients of a public inbound message, kept separate so the
+    // "Reply to the Group" checkbox can add/remove them from the real
+    // send target (not just the display label).
+    const replyOtherRecipients = (this_message.other_recipients || []).map((this_id, this_index) => (
+      { person_id: this_id, person_name: this_message.other_recipientNames[this_index] }
+    ));
+    const initialIsPublic = (reactData.threads[this_thread].is_public ?? false);
+    return {
+      newMessageRecipients: initialIsPublic ? [...newMessageRecipients, ...replyOtherRecipients] : newMessageRecipients,
+      replyCoreRecipients: newMessageRecipients,
+      replyOtherRecipients,
+      replyToList,
+      newMessageThread: this_message.thread_id || (this_message.composite_key ? this_message.composite_key.split('~')[0].replace('T:', '') : ''),
+      newMessageSubject: this_message.subject,
+      newMessageMode: true,
+      is_reply: true,
+      is_public: initialIsPublic,
+      newMessage_isPublic: initialIsPublic,
+      replyToMessageText: this_message.message_text,
+      replyToMessageAuthor: this_message.author_name,
+      replyToMessageTime: this_message.sent_time,
+    };
+  }
+
   function makeRecipientLines(this_recipient) {
     let response = [];
     let this_line = `${this_recipient.recipient_name}`;
@@ -1726,16 +1771,54 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     }, 3 * oneMinute);
   }
 
+  // A Group Chat (public) thread is one ongoing conversation, so a deep link into it (e.g. an
+  // SMS/email reply link) should land exactly where tapping Reply from the full history would:
+  // the entire thread visible, anchored to its original message - not just the single message
+  // that was linked to (which is the right behavior only for private 1:1 threads).
+  async function loadFullPublicThread(thread_id) {
+    const isFirstLoad = !reactData.threads[thread_id];
+    const deliveryRecs = (await queryAllPages({
+      KeyConditionExpression: 'thread_id = :k',
+      ExpressionAttributeValues: { ':k': thread_id },
+      TableName: 'TheseusMessages',
+    }).catch(error => {
+      cl(`Error reading public thread ${thread_id}: ${error}`);
+      return [];
+    })).filter(rec => rec.record_type === 'delivery');
+    if (deliveryRecs.length > 0) {
+      await processDeliveryRecs(deliveryRecs, '', pPerson);
+    }
+    let replyState = {};
+    const loadedThread = reactData.threads[thread_id];
+    if (isFirstLoad && loadedThread && (loadedThread.messages.length > 0)) {
+      // Only done on first load, so later refreshes (e.g. picking up new replies while this
+      // thread stays open) don't clobber a reply already being composed.
+      replyState = await buildReplyStateFromMessage(loadedThread.messages[0], thread_id);
+    }
+    updateReactData({
+      ...replyState,
+      lastReloadTime: new Date(),
+      lastActiveTime: new Date(),
+      idleState: false,
+      statusMessage: false
+    }, true);
+  }
+
   async function refreshMessages(overrideStartTime) {
     if (reactData.newMessageMode && options && options.newMessage) {
-      updateReactData({
-        threads: {},
-        sorted_threads: [],
-        lastReloadTime: new Date(),
-        lastActiveTime: new Date(),
-        idleState: false,
-        statusMessage: false
-      }, true);
+      if (reactData.newMessageThread && reactData.is_public) {
+        await loadFullPublicThread(reactData.newMessageThread);
+      }
+      else {
+        updateReactData({
+          threads: {},
+          sorted_threads: [],
+          lastReloadTime: new Date(),
+          lastActiveTime: new Date(),
+          idleState: false,
+          statusMessage: false
+        }, true);
+      }
       resetRefreshTimer();
       return;
     }
@@ -2823,43 +2906,8 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                                         {isFirstMessage &&
                                           <ReplyIcon
                                             onClick={async () => {
-                                              let newMessageRecipients = [];
-                                              let replyToList = [];
-                                              if (this_message.inOut === 'held') {
-                                                newMessageRecipients.push({ person_id: this_message.author_id, person_name: this_message.author_name });
-                                              }
-                                              else {
-                                                for (const this_person of this_message.partner_id) {
-                                                  newMessageRecipients.push({ person_id: this_person, person_name: await makeName(this_person) });
-                                                }
-                                                if (this_message.reply_to && (this_message.reply_to.length > 0)) {
-                                                  for (const this_recipient of this_message.reply_to) {
-                                                    replyToList.push({ person_id: this_recipient, person_name: await makeName(this_recipient) });
-                                                  }
-                                                }
-                                              }
-                                              // Co-recipients of a public inbound message, kept separate so the
-                                              // "Reply to the Group" checkbox can add/remove them from the real
-                                              // send target (not just the display label).
-                                              const replyOtherRecipients = (this_message.other_recipients || []).map((this_id, this_index) => (
-                                                { person_id: this_id, person_name: this_message.other_recipientNames[this_index] }
-                                              ));
-                                              const initialIsPublic = (reactData.threads[this_thread].is_public ?? false);
-                                              updateReactData({
-                                                newMessageRecipients: initialIsPublic ? [...newMessageRecipients, ...replyOtherRecipients] : newMessageRecipients,
-                                                replyCoreRecipients: newMessageRecipients,
-                                                replyOtherRecipients,
-                                                replyToList,
-                                                newMessageThread: this_message.thread_id || (this_message.composite_key ? this_message.composite_key.split('~')[0].replace('T:', '') : ''),
-                                                newMessageSubject: this_message.subject,
-                                                newMessageMode: true,
-                                                is_reply: true,
-                                                is_public: initialIsPublic,
-                                                newMessage_isPublic: initialIsPublic,
-                                                replyToMessageText: this_message.message_text,
-                                                replyToMessageAuthor: this_message.author_name,
-                                                replyToMessageTime: this_message.sent_time,
-                                              }, true);
+                                              const replyState = await buildReplyStateFromMessage(this_message, this_thread);
+                                              updateReactData(replyState, true);
                                             }}
                                           />
                                         }
@@ -3411,42 +3459,10 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                 ? async () => {
                   const msg = reactData.viewMessageDialog.replyMessage;
                   const thread = reactData.viewMessageDialog.replyThread;
-                  let newMessageRecipients = [];
-                  let replyToList = [];
-                  if (msg.inOut === 'held') {
-                    newMessageRecipients.push({ person_id: msg.author_id, person_name: msg.author_name });
-                  } else {
-                    for (const this_person of msg.partner_id) {
-                      newMessageRecipients.push({ person_id: this_person, person_name: await makeName(this_person) });
-                    }
-                    if (msg.reply_to && msg.reply_to.length > 0) {
-                      for (const this_recipient of msg.reply_to) {
-                        replyToList.push({ person_id: this_recipient, person_name: await makeName(this_recipient) });
-                      }
-                    }
-                  }
-                  // Co-recipients of a public inbound message, kept separate so the
-                  // "Reply to the Group" checkbox can add/remove them from the real
-                  // send target (not just the display label).
-                  const replyOtherRecipients = (msg.other_recipients || []).map((this_id, this_index) => (
-                    { person_id: this_id, person_name: msg.other_recipientNames[this_index] }
-                  ));
-                  const initialIsPublic = (reactData.threads[thread].is_public ?? false);
+                  const replyState = await buildReplyStateFromMessage(msg, thread);
                   updateReactData({
                     viewMessageDialog: false,
-                    newMessageRecipients: initialIsPublic ? [...newMessageRecipients, ...replyOtherRecipients] : newMessageRecipients,
-                    replyCoreRecipients: newMessageRecipients,
-                    replyOtherRecipients,
-                    replyToList,
-                    newMessageThread: msg.thread_id || (msg.composite_key ? msg.composite_key.split('~')[0].replace('T:', '') : ''),
-                    newMessageSubject: msg.subject,
-                    newMessageMode: true,
-                    is_reply: true,
-                    is_public: initialIsPublic,
-                    newMessage_isPublic: initialIsPublic,
-                    replyToMessageText: msg.message_text,
-                    replyToMessageAuthor: msg.author_name,
-                    replyToMessageTime: msg.sent_time,
+                    ...replyState,
                   }, true);
                 }
                 : null

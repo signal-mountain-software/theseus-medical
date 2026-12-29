@@ -191,6 +191,11 @@ export default () => {
         messageOptions.replyToMessageAuthor = cookies.AVAaction.recipient_name;
         messageOptions.replyToMessageTime = cookies.AVAaction.reply_sent_time;
       }
+      if (cookies.AVAaction.is_public) {
+        // Group Chat (public) threads are one ongoing conversation - MessageForm loads the
+        // entire thread for these instead of treating this like a private 1:1 reply.
+        messageOptions.is_public = true;
+      }
       return (
         <MessageForm
           pPerson={cookies.AVAaction.sender}
