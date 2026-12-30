@@ -2,6 +2,7 @@
 import { getObservationOptions, getObservationItems, makeObservationList, getActivity } from '../util/AVAObservations';
 import { getMemberList, prepareTargets } from '../util/AVAGroups';
 import { recordExists, isObject, resolveVariables, makeArray, dbClient, deepCopy, makeObj } from '../util/AVAUtilities';
+import { capturedDateExpression, capturedDateExpressions, resolveCapturedDate } from './AVACapturedDate';
 
 let sessionState;
 let checkbox = true;
@@ -15,7 +16,7 @@ let displayItalic = false;
 let doneWithTopBox = false;
 const defaultCheckedWords = ['checked', 'on', 'selected', 'true', 'always'];
 
-export async function getActivityDetail(pActRec, state) {
+export async function getActivityDetail(pActRec, state, capturedDates = {}, options = {}) {
   sessionState = state;
   if (pActRec.preLoad_code) {
     let preLoaded = await dbClient
@@ -40,17 +41,23 @@ export async function getActivityDetail(pActRec, state) {
   if (!actRec && pActRec.activity_code) {
     actRec = await getActivity(sessionState.session.client_id, pActRec.activity_code);
   }
-  let [global_default_value, global_default_object] = await prepareDefaults(actRec || pActRec);
-  let resolvedActivity = await makeObservationList(actRec || pActRec.activity_code, sessionState.session, global_default_object);
+  const sourceActivity = deepCopy(actRec || pActRec);
+  const dateExpressions = capturedDateExpressions(sourceActivity.default_value);
+  let [global_default_value, global_default_object] = await prepareDefaults(actRec || pActRec, capturedDates, options);
+  let resolvedActivity = await makeObservationList(actRec || pActRec.activity_code, sessionState.session, global_default_object, { clean: true, throwOnError: options.throwOnError });
   if (pActRec.activity_name) {
     resolvedActivity.activityRec.name = await resolveVariables(pActRec.activity_name, sessionState.session);
   }
   resolvedActivity.activityRec.default_value = global_default_value;
   resolvedActivity.activityRec.default_object = global_default_object;
+  if (dateExpressions.length) {
+    resolvedActivity.activityRec.capturedDateSource = sourceActivity;
+    resolvedActivity.activityRec.capturedDateExpressions = dateExpressions;
+  }
   return resolvedActivity;
 };
 
-export async function prepareDefaults(fact) {
+export async function prepareDefaults(fact, capturedDates = {}, options = {}) {
   let excludeList = ['reservation', 'play_video'];
   let returnArray = [];
   let returnObject = {};
@@ -93,7 +100,7 @@ export async function prepareDefaults(fact) {
     });
   }
   for (let dField in defaultValues) {
-    let dValue = await resolveDefaults(fact, dField, defaultValues[dField]);
+    let dValue = await resolveDefaults(fact, dField, defaultValues[dField], capturedDates, options);
     // we're returning an array and an object, they are duplicates of one another and consumed as needed by their targets
     // each entry is a default value which could be:
     //     a string alone (as in "myDefault")
@@ -118,11 +125,15 @@ export async function prepareDefaults(fact) {
   return [returnArray, returnObject];
 }
 
-export async function resolveDefaults(fact, this_key, this_value) {
+export async function resolveDefaults(fact, this_key, this_value, capturedDates = {}, options = {}) {
+  const capturedDate = capturedDateExpression(this_value);
+  if (capturedDate) {
+    return await resolveCapturedDate(capturedDate, capturedDates, sessionState.session);
+  }
   if (typeof (this_value) !== 'string') {
     let workObj = deepCopy(this_value);
     for (let aKey in workObj) {
-      workObj[aKey] = await resolveDefaults(fact, aKey, workObj[aKey]);
+      workObj[aKey] = await resolveDefaults(fact, aKey, workObj[aKey], capturedDates, options);
     }
     workObj = await specialCases(this_key, workObj);
     return workObj;
@@ -200,14 +211,14 @@ export async function resolveDefaults(fact, this_key, this_value) {
         let global_defaults = dValue.global_defaults;
         if (!dValue.hasOwnProperty('column_list') || (dValue.column_list.length === 0)) {
           let column_defaults = Object.assign({}, global_defaults);
-          let column_object = deepCopy(await makeObservationList(fact.activity_code, sessionState.session, column_defaults));
+          let column_object = deepCopy(await makeObservationList(fact.activity_code, sessionState.session, column_defaults, { clean: true, throwOnError: options.throwOnError }));
           column_object.column_defaults = column_defaults;
           responseArray.push(column_object);
         }
         else {
           for (let m = 0; m < dValue.column_list.length; m++) {
             let column_defaults = Object.assign({}, global_defaults, dValue.column_list[m].column_defaults);
-            let column_object = deepCopy(await makeObservationList(dValue.column_list[m].activity_id, sessionState.session, column_defaults));
+            let column_object = deepCopy(await makeObservationList(dValue.column_list[m].activity_id, sessionState.session, column_defaults, { clean: true, throwOnError: options.throwOnError }));
             column_object.column_defaults = column_defaults;
             responseArray.push(column_object);
           }
@@ -225,7 +236,7 @@ export async function resolveDefaults(fact, this_key, this_value) {
   }
 }
 
-export async function buildDisplayRows(listValues, defaults, qualifiers) {
+export async function buildDisplayRows(listValues, defaults, qualifiers, rowSources = [], session) {
   // Reset module-level state so successive calls start clean
   checkbox = true;
   ignore = false;
@@ -337,6 +348,7 @@ export async function buildDisplayRows(listValues, defaults, qualifiers) {
     if (instruction[0]) {
       let docRows;
       let rObj = {
+        sourceId: rowSources[vIndex],
         checkbox,
         isChecked: false,
         noUpdate: false,
@@ -361,7 +373,7 @@ export async function buildDisplayRows(listValues, defaults, qualifiers) {
         if ((defaults.hasOwnProperty(instruction[0]) && defaultCheckedWords.includes(defaults[instruction[0]])) // this item is checked off by default
           || (defaultCheckedWords.includes(observationDefaultValue))) {  // this item is checked off because this instruction had a modifier such as [default=checked]
           // [rObj.qualSelections, rObj.qualData, docRows] = await buildQualifiers(rObj.observationKey);  // see if there any any qualifiers for this item
-          let qualResponse = await buildQualifiers(rObj.observationKey);  // see if there any any qualifiers for this item
+          let qualResponse = await buildQualifiers(rObj.observationKey, session, defaults);  // see if there any any qualifiers for this item
           rObj.qualSelections = deepCopy(qualResponse.selections);
           rObj.qualData = deepCopy(qualResponse.data);
           rObj.moreInfo = deepCopy(qualResponse.moreInfo);
@@ -380,6 +392,7 @@ export async function buildDisplayRows(listValues, defaults, qualifiers) {
       displayRowList.push(rObj);
       if (docRows) {
         displayRowList.push({
+          sourceId: rowSources[vIndex],
           checkbox: false,
           isChecked: false,
           required: false,
@@ -415,6 +428,7 @@ export async function buildDisplayRows(listValues, defaults, qualifiers) {
         this_qualifier = splitInstruction[1].replace(']', '');
       }
       let rObj = {
+        sourceId: rowSources[vIndex],
         checkbox: false,
         required,
         rowTest: deepCopy(rowTestArray),
@@ -448,6 +462,7 @@ export async function buildDisplayRows(listValues, defaults, qualifiers) {
     //      so the row looked like "~<instruction[1]>" or "~~<instruction[1]>"
     // Turns out, this is a header line in instruction[1]
     displayRowList.push({
+      sourceId: rowSources[vIndex],
       checkbox: false,
       required: false,
       rowTest: deepCopy(rowTestArray),
@@ -488,8 +503,7 @@ export async function buildDisplayRows(listValues, defaults, qualifiers) {
 
 let rememberedQualifiers = {};
 async function fetchQualifierData(qKey) {
-  let selections = {};
-  let data = {};
+  let data = [];
   let moreInfo = {};
   let docLineList = [];
   let oItem = await getObservationItems(qKey);
@@ -502,14 +516,6 @@ async function fetchQualifierData(qKey) {
       if (data.__dbError) {
         return { dbError: true };
       }
-      oItem.options.display_value.forEach(v => {
-        if (v.default) {
-          selections[v.title] = {};
-          makeArray(v.default).forEach(dVal => {
-            selections[v.title][dVal] = true;
-          });
-        }
-      });
     }
     else if (prop.startsWith('doc_line')) {
       docLineList[Number(prop.split(':')[1])] = oItem[prop].display_value;
@@ -526,10 +532,49 @@ async function fetchQualifierData(qKey) {
       }
     }
   }
-  return { selections, data, moreInfo, docLines: docLineList.join('') };
+  return { data, moreInfo, docLines: docLineList.join('') };
 }
 
-export async function buildQualifiers(qKey) {
+async function resolveQualifierData(qualifierData, session, variables) {
+  const resolved = deepCopy(qualifierData);
+  if (!Array.isArray(resolved.data)) { resolved.data = []; }
+  const resolveText = async value => (
+    session && typeof value === 'string'
+      ? resolveVariables(value, session, variables)
+      : value
+  );
+
+  for (let item of resolved.data) {
+    item.title = await resolveText(item.title);
+    if (Array.isArray(item.default)) {
+      item.default = await Promise.all(item.default.map(resolveText));
+    }
+    else {
+      item.default = await resolveText(item.default);
+    }
+    if (Array.isArray(item.option)) {
+      for (let option of item.option) {
+        option.display = await resolveText(option.display);
+      }
+    }
+  }
+  for (let key of Object.keys(resolved.moreInfo)) {
+    resolved.moreInfo[key] = await resolveText(resolved.moreInfo[key]);
+  }
+  resolved.docLines = await resolveText(resolved.docLines);
+  resolved.selections = {};
+  resolved.data.forEach(item => {
+    if (item.default) {
+      resolved.selections[item.title] = {};
+      makeArray(item.default).forEach(value => {
+        resolved.selections[item.title][value] = true;
+      });
+    }
+  });
+  return resolved;
+}
+
+export async function buildQualifiers(qKey, session, variables = {}) {
   if (!qKey) {
     return [{}, {}];
   }
@@ -544,5 +589,5 @@ export async function buildQualifiers(qKey) {
     }
     rememberedQualifiers[qKey] = built;
   }
-  return rememberedQualifiers[qKey];
+  return await resolveQualifierData(rememberedQualifiers[qKey], session, variables);
 }

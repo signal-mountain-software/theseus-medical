@@ -274,7 +274,7 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     inOut_filter: (options && options.inOut_filter) || false,
     isSmall: (window.window.innerWidth < 800),
     isTiny: (window.window.innerWidth < 500),
-    is_public: false,
+    is_public: ((options && options.newMessage && options.newMessageThread && options.is_public) ? true : false),
     is_reply: ((options && options.newMessage && options.newMessageThread) ? true : false),
     lastActiveTime: new Date(),
     lastReloadTime: 0,
@@ -291,7 +291,11 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     newMessageThread: ((options && options.newMessage && options.newMessageThread) ? options.newMessageThread : false),
     newMessageVMAlternative: false,
     newMessageVMAltText: '',
+    newMessage_isPublic: ((options && options.newMessage && options.newMessageThread && options.is_public) ? true : false),
     newUrgentMessage: false,
+    replyToMessageText: ((options && options.newMessage && options.replyToMessageText) ? options.replyToMessageText : ''),
+    replyToMessageAuthor: ((options && options.newMessage && options.replyToMessageAuthor) ? options.replyToMessageAuthor : ''),
+    replyToMessageTime: ((options && options.newMessage && options.replyToMessageTime) ? options.replyToMessageTime : null),
     scheduledSend: false,
     scheduledSendTime: null,
     showScheduleDialog: false,
@@ -777,6 +781,35 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     return;
   }
 
+  function discardDraftMessage() {
+    if (options && options.newMessage) {
+      onReset();
+      return;
+    }
+    updateReactData({
+      newMessageRecipients: [],
+      selectedPeople_count: 0,
+      newMessageSubject: '',
+      newMessageText: '',
+      attachments_to_send: [],
+      selectedPeople_list: [],
+      replyToList: [],
+      newMessageMode: false,
+      is_reply: false,
+      is_public: false,
+      newMessage_isPublic: false,
+      replyCoreRecipients: [],
+      replyOtherRecipients: [],
+      replyToMessageText: '',
+      replyToMessageAuthor: '',
+      replyToMessageTime: null,
+      scheduledSend: false,
+      scheduledSendTime: null,
+      showScheduleDialog: false,
+      discardPending: false,
+    }, true);
+  }
+
   async function sendMessage() {
     if (postingMessageRef.current) { return false; }
     postingMessageRef.current = true;
@@ -893,11 +926,13 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
       await submitPostOfficeSubmission(submission);
       const nowTime = new Date().getTime();
       if (submission.records.length === 1) {
-        reactData.threads[reactData.newMessageThread] = {
-          last_update: nowTime,
-          delete_flag: false,
-          messages: [
-            {
+        // Replying (as opposed to starting a brand new thread) means reactData.newMessageThread
+        // is already an existing thread_id with its own history and is_public flag - build the
+        // new message, then merge it into that existing thread rather than replacing the thread
+        // wholesale, which would otherwise wipe out prior messages and silently reset is_public
+        // to undefined/false until the next refresh (hiding "Reply to the Group" in the meantime).
+        const existingThread = reactData.threads[reactData.newMessageThread];
+        const newThreadMessage = {
               message_text: PostOfficeRec.Item.message_text,
               html_message_text: PostOfficeRec.Item.html_message_text || PostOfficeRec.Item.message_text,
               subject: PostOfficeRec.Item.subject,
@@ -939,10 +974,22 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
               other_recipients: [],   // these are IDs of people who - on an inbound message to me - also received the same message
               other_recipientNames: [],   // these are NamesIDs of people who - on an inbound message to me - also received the same message
               is_public: reactData.is_public
-            }
-          ]
         };
-        reactData.sorted_threads.unshift(reactData.newMessageThread);
+        if (existingThread) {
+          existingThread.messages.push(newThreadMessage);
+          existingThread.last_update = nowTime;
+          // is_public is sticky once true - a thread already known to be public can't become
+          // private retroactively just because this particular reply wasn't marked public.
+          existingThread.is_public = existingThread.is_public || reactData.is_public;
+        } else {
+          reactData.threads[reactData.newMessageThread] = {
+            last_update: nowTime,
+            delete_flag: false,
+            is_public: reactData.is_public,
+            messages: [newThreadMessage]
+          };
+          reactData.sorted_threads.unshift(reactData.newMessageThread);
+        }
       }
       const recipientMessageText = `${listFromArray(((reactData.newMessageRecipients.length > 0)
         ? reactData.newMessageRecipients
@@ -967,7 +1014,15 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
         scheduledSendTime: null,
         showScheduleDialog: false,
         is_public: false,
+        newMessage_isPublic: false,
         is_reply: false,
+        replyCoreRecipients: [],
+        replyOtherRecipients: [],
+        replyToMessageText: '',
+        replyToMessageAuthor: '',
+        replyToMessageTime: null,
+        selectedPeople_count: 0,
+        selectedPeople_list: [],
         alert: {
           severity: 'success',
           title: 'Your Message',
@@ -1359,11 +1414,12 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
           // to .get() the delivery record and populate `result` with opened/replied text.
           if (my_id && my_id !== '*any') {
             const deliveryMethod = standardizeMethod(this_deliveryRec.deliver_method || 'AVA');
+            const recipientName = this_deliveryRec.deliver_to === my_id
+              ? (reactData.myName || this_deliveryRec.deliver_to)
+              : (String((await makeName(this_deliveryRec.deliver_to)) || '').trim() || this_deliveryRec.deliver_to);
             reactData.threads[this_deliveryRec.thread_id].messages[message_number].recipients.push({
               recipient_id: this_deliveryRec.deliver_to,
-              recipient_name: this_deliveryRec.deliver_to === my_id
-                ? (reactData.myName || this_deliveryRec.deliver_to)
-                : this_deliveryRec.deliver_to,
+              recipient_name: recipientName,
               wasHeld: false,
               methods: {
                 [deliveryMethod]: {
@@ -1446,6 +1502,10 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
         flagLabels.push('Carrier OK');
       }
       if (allResults.some(res => res.includes('machine') || res.includes('beep'))) { flagLabels.push('Machine'); }
+      if (allResults.some(res => res.startsWith('undeliverable'))) { flagLabels.push('Bounced'); }
+      if (allResults.some(res => res.startsWith('reported as spam'))) { flagLabels.push('Reported Spam'); }
+      if (allResults.some(res => res.startsWith('opted out'))) { flagLabels.push('Opted Out'); }
+      if (allResults.some(res => res.startsWith('auto-reply'))) { flagLabels.push('Auto-Reply'); }
       if (r.wasHeld) { flagLabels.push('Held'); }
       if (r.status_blocked) { flagLabels.push('Blocked'); }
       if (r.status_redirected) { flagLabels.push('Redirected'); }
@@ -1470,6 +1530,50 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
         }
       }
     }
+  }
+
+  // Builds the reactData fields that put MessageForm into "replying to this_message" mode -
+  // shared by the Reply icon (tapped from the full history), the message-detail dialog's Reply
+  // action, and the Group Chat deep-link entry point (so deep links land in exactly the same
+  // state a user would reach by tapping Reply themselves).
+  async function buildReplyStateFromMessage(this_message, this_thread) {
+    let newMessageRecipients = [];
+    let replyToList = [];
+    if (this_message.inOut === 'held') {
+      newMessageRecipients.push({ person_id: this_message.author_id, person_name: this_message.author_name });
+    }
+    else {
+      for (const this_person of this_message.partner_id) {
+        newMessageRecipients.push({ person_id: this_person, person_name: await makeName(this_person) });
+      }
+      if (this_message.reply_to && (this_message.reply_to.length > 0)) {
+        for (const this_recipient of this_message.reply_to) {
+          replyToList.push({ person_id: this_recipient, person_name: await makeName(this_recipient) });
+        }
+      }
+    }
+    // Co-recipients of a public inbound message, kept separate so the
+    // "Reply to the Group" checkbox can add/remove them from the real
+    // send target (not just the display label).
+    const replyOtherRecipients = (this_message.other_recipients || []).map((this_id, this_index) => (
+      { person_id: this_id, person_name: this_message.other_recipientNames[this_index] }
+    ));
+    const initialIsPublic = (reactData.threads[this_thread].is_public ?? false);
+    return {
+      newMessageRecipients: initialIsPublic ? [...newMessageRecipients, ...replyOtherRecipients] : newMessageRecipients,
+      replyCoreRecipients: newMessageRecipients,
+      replyOtherRecipients,
+      replyToList,
+      newMessageThread: this_message.thread_id || (this_message.composite_key ? this_message.composite_key.split('~')[0].replace('T:', '') : ''),
+      newMessageSubject: this_message.subject,
+      newMessageMode: true,
+      is_reply: true,
+      is_public: initialIsPublic,
+      newMessage_isPublic: initialIsPublic,
+      replyToMessageText: this_message.message_text,
+      replyToMessageAuthor: this_message.author_name,
+      replyToMessageTime: this_message.sent_time,
+    };
   }
 
   function makeRecipientLines(this_recipient) {
@@ -1526,11 +1630,62 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     let alreadyOpened = false;
     for (let this_result of request.resultArray) {
       const clientTZ = state.session.client_timezone;
-      if (this_result.result.toLowerCase().startsWith('reply')) {
+      const lowerResult = this_result.result.toLowerCase();
+      if (lowerResult.startsWith('reply')) {
         return `Replied to ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
       }
-      else if (this_result.result.toLowerCase() === 'response') {
+      else if (lowerResult === 'response') {
         return `Call responded to with "${this_result.response}" ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      // Bounces/complaints/auto-replies are terminal-enough statuses that - like a reply - should
+      // always surface regardless of what other (e.g. stale "submitted"/"send") entries exist in
+      // the array; otherwise a genuine bounce can get silently masked by an earlier, now-outdated
+      // "successfully sent" value.
+      else if (lowerResult.startsWith('bounce')) {
+        const rawSubType = this_result.result.split('-')[1]?.trim().toLowerCase();
+        // AWS's own bounce taxonomy treats "General" (a Permanent bounce's catch-all/unspecified
+        // subtype) as meaning the recipient's address doesn't really exist, and "NoEmail" means SES
+        // couldn't even retrieve a recipient address from the bounce message - both are, in plain
+        // terms, a bad address. A bare "Transient"/"Permanent" (no finer subtype) shows up when our
+        // own MAILER-DAEMON parser couldn't extract AWS's finer category - in practice (e.g. a
+        // domain with a null MX that AWS's own send path doesn't pre-detect) that also just means
+        // the address can't actually receive mail, so we label it the same friendly way.
+        // "Suppressed"/"OnAccountSuppressionList" mean SES didn't even attempt delivery because the
+        // address was already on a suppression list (global or this account's) from an earlier
+        // bounce/complaint - distinct from a brand-new bad address, so it gets its own label.
+        const bounceLabels = {
+          general: 'Bad address',
+          noemail: 'Bad address',
+          transient: 'Bad address',
+          permanent: 'Bad address',
+          suppressed: 'On suppression list',
+          onaccountsuppressionlist: 'On suppression list',
+          ontenantsuppressionlist: 'On suppression list',
+          unsubscribedrecipient: 'Unsubscribed',
+          emailvalidationsuppressed: 'Suppressed (failed validation)',
+          mailboxfull: 'Mailbox full',
+          messagetoolarge: 'Message too large',
+          contentrejected: 'Content rejected',
+          attachmentrejected: 'Attachment rejected',
+          undetermined: 'Undetermined'
+        };
+        const friendlyLabel = rawSubType ? (bounceLabels[rawSubType] || sentenceCase(rawSubType)) : null;
+        return `Undeliverable${friendlyLabel ? ` (${friendlyLabel})` : ''} ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      else if (lowerResult.startsWith('reportedspam') || lowerResult === 'complaint') {
+        return `Reported as spam ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      // SMS delivery failures (AWS SNS only ever reports SUCCESS/FAILURE for a text) - render with
+      // the same "Undeliverable" wording as an e-Mail bounce so it picks up the same "Bounced" flag.
+      else if (lowerResult === 'undeliverable') {
+        const providerResponse = this_result.info && this_result.info.providerResponse;
+        return `Undeliverable${providerResponse ? ` (${providerResponse})` : ''} ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      else if (lowerResult === 'optout') {
+        return `Opted out ("STOP") ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      else if (lowerResult === 'autoreply') {
+        return `Auto-reply received ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
       }
       else if (!alreadyOpened) {
         if (this_result.result.toLowerCase() === 'open') {
@@ -1671,16 +1826,54 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     }, 3 * oneMinute);
   }
 
+  // A Group Chat (public) thread is one ongoing conversation, so a deep link into it (e.g. an
+  // SMS/email reply link) should land exactly where tapping Reply from the full history would:
+  // the entire thread visible, anchored to its original message - not just the single message
+  // that was linked to (which is the right behavior only for private 1:1 threads).
+  async function loadFullPublicThread(thread_id) {
+    const isFirstLoad = !reactData.threads[thread_id];
+    const deliveryRecs = (await queryAllPages({
+      KeyConditionExpression: 'thread_id = :k',
+      ExpressionAttributeValues: { ':k': thread_id },
+      TableName: 'TheseusMessages',
+    }).catch(error => {
+      cl(`Error reading public thread ${thread_id}: ${error}`);
+      return [];
+    })).filter(rec => rec.record_type === 'delivery');
+    if (deliveryRecs.length > 0) {
+      await processDeliveryRecs(deliveryRecs, '', pPerson);
+    }
+    let replyState = {};
+    const loadedThread = reactData.threads[thread_id];
+    if (isFirstLoad && loadedThread && (loadedThread.messages.length > 0)) {
+      // Only done on first load, so later refreshes (e.g. picking up new replies while this
+      // thread stays open) don't clobber a reply already being composed.
+      replyState = await buildReplyStateFromMessage(loadedThread.messages[0], thread_id);
+    }
+    updateReactData({
+      ...replyState,
+      lastReloadTime: new Date(),
+      lastActiveTime: new Date(),
+      idleState: false,
+      statusMessage: false
+    }, true);
+  }
+
   async function refreshMessages(overrideStartTime) {
     if (reactData.newMessageMode && options && options.newMessage) {
-      updateReactData({
-        threads: {},
-        sorted_threads: [],
-        lastReloadTime: new Date(),
-        lastActiveTime: new Date(),
-        idleState: false,
-        statusMessage: false
-      }, true);
+      if (reactData.newMessageThread && reactData.is_public) {
+        await loadFullPublicThread(reactData.newMessageThread);
+      }
+      else {
+        updateReactData({
+          threads: {},
+          sorted_threads: [],
+          lastReloadTime: new Date(),
+          lastActiveTime: new Date(),
+          idleState: false,
+          statusMessage: false
+        }, true);
+      }
       resetRefreshTimer();
       return;
     }
@@ -1987,24 +2180,53 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                               alignItems={'flex-end'}
                               justifyContent={'center'}
                             >
-                              {/* Show public/private checkbox when multiple recipients, otherwise show Add Reply To */}
-                              {((reactData.selectedPeople_count > 1) || (reactData.newMessage_isPublic)) &&
+                              {/* Show public/private checkbox when multiple recipients, otherwise show Add Reply To.
+                                  A group recipient (r.group_id) always counts as "multiple" even if
+                                  selectedPeople_count is only 1 - selectedPeople_count reflects the number of
+                                  selected entries, not each group's actual (and potentially changing) membership. */}
+                              {((reactData.selectedPeople_count > 1)
+                                || (reactData.newMessage_isPublic)
+                                || (reactData.newMessageRecipients || []).some(r => r.group_id)) &&
                                 <Typography
                                   style={AVATextStyle({ size: 1, bold: reactData.is_public, color: reactData.is_public ? 'red' : null, cursor: 'pointer' })}
                                   onClick={() => {
+                                    const newIsPublic = !reactData.is_public;
                                     updateReactData({
-                                      is_public: !reactData.is_public
+                                      is_public: newIsPublic,
+                                      // For a reply, checking/unchecking "Reply to the Group" must actually
+                                      // grow/shrink the real recipient set, not just the display label -
+                                      // otherwise "The Group" label would be shown while only the sender
+                                      // actually receives the message.
+                                      ...(reactData.is_reply ? {
+                                        newMessageRecipients: newIsPublic
+                                          ? [...(reactData.replyCoreRecipients || reactData.newMessageRecipients), ...(reactData.replyOtherRecipients || [])]
+                                          : (reactData.replyCoreRecipients || reactData.newMessageRecipients)
+                                      } : {})
                                     }, true);
                                   }}
                                 >
-                                  {`${reactData.is_reply ? 'Reply to the Group' : 'Replies Visible to All'} ${(reactData.is_public) ? '☑' : '☐'}`}
+                                  {`${reactData.is_reply ? 'Reply to the Group' : 'This is a Group Chat'} ${(reactData.is_public) ? '☑' : '☐'}`}
                                 </Typography>
                               }
                             </Box>
                           </Box>
 
-                          {!reactData.is_reply &&
-                            <Box display='flex' flexDirection='row' alignItems='flex-end' gap={1} marginBottom={2} style={{ width: '100%' }}>
+                          {reactData.is_reply
+                            ? <Box key='subject-reply' display='flex' flexDirection='row' alignItems='flex-end' gap={1} marginTop={1} marginBottom={2} style={{ width: '100%' }}>
+                              <Typography
+                                style={AVATextStyle({ size: 0.82, opacity: 0.6, overflow: 'visible', margin: { bottom: 0.35, right: 0.5, left: 0.13 } })}
+                              >
+                                {'Subject'}
+                              </Typography>
+                              <TextField
+                                id='Message_subject_reply'
+                                autoComplete='off'
+                                style={{ ...AVATextStyle({ size: 1.2, bold: true, margin: { right: 1.5 } }), flexGrow: 1, minWidth: 0, width: 'auto' }}
+                                InputProps={{ readOnly: true }}
+                                value={`${reactData.is_public ? '(Reply all)' : '(Reply)'} ${reactData.newMessageSubject || ''}`}
+                              />
+                            </Box>
+                            : <Box key='subject-new' display='flex' flexDirection='row' alignItems='flex-end' gap={1} marginTop={1} marginBottom={2} style={{ width: '100%' }}>
                               <Typography
                                 style={AVATextStyle({ size: 0.82, opacity: 0.6, overflow: 'visible', margin: { bottom: 0.35, right: 0.5, left: 0.13 } })}
                               >
@@ -2035,10 +2257,41 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                           </a>
                         ))}
                       </Box>
+                      {reactData.is_reply && reactData.replyToMessageText &&
+                        <Box
+                          key='replyToMessagePreview'
+                          display='flex'
+                          flexDirection='column'
+                          style={{ width: '100%' }}
+                          marginBottom={1}
+                        >
+                          <Typography
+                            style={AVATextStyle({ size: 0.82, opacity: 0.6, margin: { left: 0.1, bottom: 0.3, top: 0 } })}
+                          >
+                            {(() => {
+                              const timeStr = reactData.replyToMessageTime
+                                ? ` (${makeReadableTime(reactData.replyToMessageTime, state.session.client_timezone)})`
+                                : '';
+                              return reactData.replyToMessageAuthor
+                                ? `${reactData.replyToMessageAuthor} wrote${timeStr}:`
+                                : `Previous message${timeStr}:`;
+                            })()}
+                          </Typography>
+                          <Typography
+                            style={{
+                              ...AVATextStyle({ size: 0.82, opacity: 0.6, margin: { left: 0.1, bottom: 0.3 } }),
+                              whiteSpace: 'pre-wrap',
+                              overflowWrap: 'break-word'
+                            }}
+                          >
+                            {reactData.replyToMessageText}
+                          </Typography>
+                        </Box>
+                      }
                       {!reactData.html_message &&
                         <>
                           <Typography
-                            style={AVATextStyle({ size: 0.82, opacity: 0.6, margin: { left: 0.1, bottom: 0.3, top: (reactData.is_reply ? 1.5 : 0) } })}
+                            style={AVATextStyle({ size: 0.82, opacity: 0.6, margin: { left: 0.1, bottom: 0.3, top: 0 } })}
                           >
                             {'Message Text'}
                           </Typography>
@@ -2191,69 +2444,100 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                           alignItems={'flex-end'}
                           justifyContent={'flex-start'}
                         >
-                          <Button
-                            className={AVAClass.AVAButton}
-                            style={((reactData.newMessageText.length > 0) && (reactData.newMessageRecipients.length > 0))
-                              ? { marginTop: '24px', backgroundColor: 'green', color: 'white' }
-                              : { marginTop: '24px', backgroundColor: 'white', color: 'green' }
-                            }
-                            size='small'
-                            disabled={reactData.postingMessage}
-                            onClick={async () => {
-                              const pendingMessageText = getPendingMessageText();
-                              if (pendingMessageText.length === 0) {
-                                updateReactData({
-                                  warning: true,
-                                  alert: {
-                                    severity: 'warning',
-                                    title: `Need Message Text`,
-                                    message: `There isn't anything to send!`,
-                                  }
-                                }, true);
-                              }
-                              else if (reactData.newMessageRecipients.length === 0) {
-                                updateReactData({
-                                  warning: true,
-                                  alert: {
-                                    severity: 'warning',
-                                    title: `Need Recipient(s)`,
-                                    message: `You didn't choose anyone to send this to!`,
-                                  }
-                                }, true);
-                              }
-                              else if (reactData.scheduledSend
-                                && (!reactData.scheduledSendTime || (makeDate(reactData.scheduledSendTime).date.getTime() <= new Date().getTime()))
-                              ) {
-                                updateReactData({
-                                  warning: true,
-                                  alert: {
-                                    severity: 'warning',
-                                    title: `Need a Delivery Time`,
-                                    message: `Choose a future date and time to schedule this message, or turn off scheduling.`,
-                                  }
-                                }, true);
-                              }
-                              else if (!reactData.warning) {
-                                if (pendingMessageText !== reactData.newMessageText) {
+                          <Box display='flex' flexDirection='row' alignItems='center'>
+                            <Button
+                              className={AVAClass.AVAButton}
+                              style={{ marginTop: '24px', marginRight: '16px', border: '0.75px solid darkred', color: 'darkred', backgroundColor: 'white' }}
+                              size='small'
+                              disabled={reactData.postingMessage}
+                              onClick={() => {
+                                if ((reactData.newMessageText.length > 0) || (reactData.newMessageRecipients.length > 0)) {
+                                  updateReactData({ discardPending: true }, true);
+                                }
+                                else {
+                                  discardDraftMessage();
+                                }
+                              }}
+                              startIcon={<CloseIcon className={classes.tightRight} size="small" />}
+                            >
+                              {'Cancel'}
+                            </Button>
+                            <Button
+                              className={AVAClass.AVAButton}
+                              style={{ marginTop: '24px', backgroundColor: 'green', color: 'white' }}
+                              size='small'
+                              disabled={reactData.postingMessage}
+                              onClick={async () => {
+                                const pendingMessageText = getPendingMessageText();
+                                if (pendingMessageText.length === 0) {
                                   updateReactData({
-                                    newMessageText: pendingMessageText
-                                  }, false);
+                                    warning: true,
+                                    alert: {
+                                      severity: 'warning',
+                                      title: `Need Message Text`,
+                                      message: `There isn't anything to send!`,
+                                    }
+                                  }, true);
                                 }
-                                const sendWasSuccessful = await sendMessage();
-                                if (sendWasSuccessful) {
-                                  if (options && options.newMessage) {
-                                    onReset();
+                                else if (reactData.newMessageRecipients.length === 0) {
+                                  updateReactData({
+                                    warning: true,
+                                    alert: {
+                                      severity: 'warning',
+                                      title: `Need Recipient(s)`,
+                                      message: `You didn't choose anyone to send this to!`,
+                                    }
+                                  }, true);
+                                }
+                                else if (reactData.scheduledSend
+                                  && (!reactData.scheduledSendTime || (makeDate(reactData.scheduledSendTime).date.getTime() <= new Date().getTime()))
+                                ) {
+                                  updateReactData({
+                                    warning: true,
+                                    alert: {
+                                      severity: 'warning',
+                                      title: `Need a Delivery Time`,
+                                      message: `Choose a future date and time to schedule this message, or turn off scheduling.`,
+                                    }
+                                  }, true);
+                                }
+                                else if (!reactData.warning) {
+                                  if (pendingMessageText !== reactData.newMessageText) {
+                                    updateReactData({
+                                      newMessageText: pendingMessageText
+                                    }, false);
                                   }
-                                  else {
-                                    await refreshMessages();
+                                  const sendWasSuccessful = await sendMessage();
+                                  if (sendWasSuccessful) {
+                                    if (options && options.newMessage) {
+                                      onReset();
+                                    }
+                                    else {
+                                      await refreshMessages();
+                                    }
                                   }
                                 }
-                              }
-                            }}
-                            startIcon={(reactData.scheduledSend ? <ScheduleIcon className={classes.tightRight} size="small" /> : <SendIcon className={classes.tightRight} size="small" />)}
-                          >
-                            {reactData.scheduledSend ? 'Schedule Send' : 'Send'}
-                          </Button>
+                              }}
+                              startIcon={(reactData.scheduledSend ? <ScheduleIcon className={classes.tightRight} size="small" /> : <SendIcon className={classes.tightRight} size="small" />)}
+                            >
+                              {reactData.scheduledSend ? 'Schedule Send' : 'Send'}
+                            </Button>
+                          </Box>
+                          {reactData.discardPending &&
+                            <AVAConfirm
+                              promptText={'Discard this message? Your draft will be lost.'}
+                              cancelText={'Go Back'}
+                              onCancel={() => {
+                                updateReactData({
+                                  discardPending: false
+                                }, true);
+                              }}
+                              onConfirm={() => {
+                                discardDraftMessage();
+                              }}
+                            >
+                            </AVAConfirm>
+                          }
                           {reactData.showScheduleDialog &&
                             <Dialog open onClose={() => updateReactData({ showScheduleDialog: false }, true)} maxWidth='xs'>
                               <Box p={3} display='flex' flexDirection='column' style={{ gap: '16px', minWidth: '280px' }}>
@@ -2473,38 +2757,6 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                               <DescriptionIcon style={{ marginLeft: reactData.isSmall ? 0 : 6 }} fontSize='small' />
                             </Box>
                           }
-                          <Box
-                            display='flex'
-                            alignItems='center'
-                            justifyContent='flex-end'
-                            style={{ cursor: 'pointer' }}
-                            onClick={() => {
-                              if (options && options.newMessage) {
-                                onReset();
-                                return;
-                              }
-                              updateReactData({
-                                newMessageRecipients: [],
-                                selectedPeople_count: 0,
-                                newMessageSubject: '',
-                                newMessageText: '',
-                                attachments_to_send: [],
-                                selectedPeople_list: [],
-                                replyToList: [],
-                                newMessageMode: false,
-                                is_reply: false,
-                                is_public: false,
-                                scheduledSend: false,
-                                scheduledSendTime: null,
-                                showScheduleDialog: false,
-                              }, true);
-                            }}
-                          >
-                            <Typography style={withMobileTextCap(AVATextStyle({ size: 1 }))}>
-                              {reactData.isSmall ? 'Discard' : 'Discard Message'}
-                            </Typography>
-                            <CloseIcon style={{ marginLeft: reactData.isSmall ? 0 : 6 }} fontSize='small' />
-                          </Box>
                         </Box>
                       </Box>
                     </Box>
@@ -2709,31 +2961,8 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                                         {isFirstMessage &&
                                           <ReplyIcon
                                             onClick={async () => {
-                                              let newMessageRecipients = [];
-                                              let replyToList = [];
-                                              if (this_message.inOut === 'held') {
-                                                newMessageRecipients.push({ person_id: this_message.author_id, person_name: this_message.author_name });
-                                              }
-                                              else {
-                                                for (const this_person of this_message.partner_id) {
-                                                  newMessageRecipients.push({ person_id: this_person, person_name: await makeName(this_person) });
-                                                }
-                                                if (this_message.reply_to && (this_message.reply_to.length > 0)) {
-                                                  for (const this_recipient of this_message.reply_to) {
-                                                    replyToList.push({ person_id: this_recipient, person_name: await makeName(this_recipient) });
-                                                  }
-                                                }
-                                              }
-                                              updateReactData({
-                                                newMessageRecipients,
-                                                replyToList,
-                                                newMessageThread: this_message.thread_id || (this_message.composite_key ? this_message.composite_key.split('~')[0].replace('T:', '') : ''),
-                                                newMessageSubject: this_message.subject,
-                                                newMessageMode: true,
-                                                is_reply: true,
-                                                is_public: (reactData.threads[this_thread].is_public ?? false),
-                                                newMessage_isPublic: (reactData.threads[this_thread].is_public ?? false)
-                                              }, true);
+                                              const replyState = await buildReplyStateFromMessage(this_message, this_thread);
+                                              updateReactData(replyState, true);
                                             }}
                                           />
                                         }
@@ -3158,6 +3387,15 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                           newUrgentMessage: false,
                           newMessageRecipients: [],
                           is_reply: false,
+                          is_public: false,
+                          newMessage_isPublic: false,
+                          replyCoreRecipients: [],
+                          replyOtherRecipients: [],
+                          replyToMessageText: '',
+                          replyToMessageAuthor: '',
+                          replyToMessageTime: null,
+                          selectedPeople_count: 0,
+                          selectedPeople_list: [],
                           replyToList: [],
                           newMessageThread: false,
                           scheduledSend: false,
@@ -3276,30 +3514,10 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                 ? async () => {
                   const msg = reactData.viewMessageDialog.replyMessage;
                   const thread = reactData.viewMessageDialog.replyThread;
-                  let newMessageRecipients = [];
-                  let replyToList = [];
-                  if (msg.inOut === 'held') {
-                    newMessageRecipients.push({ person_id: msg.author_id, person_name: msg.author_name });
-                  } else {
-                    for (const this_person of msg.partner_id) {
-                      newMessageRecipients.push({ person_id: this_person, person_name: await makeName(this_person) });
-                    }
-                    if (msg.reply_to && msg.reply_to.length > 0) {
-                      for (const this_recipient of msg.reply_to) {
-                        replyToList.push({ person_id: this_recipient, person_name: await makeName(this_recipient) });
-                      }
-                    }
-                  }
+                  const replyState = await buildReplyStateFromMessage(msg, thread);
                   updateReactData({
                     viewMessageDialog: false,
-                    newMessageRecipients,
-                    replyToList,
-                    newMessageThread: msg.thread_id || (msg.composite_key ? msg.composite_key.split('~')[0].replace('T:', '') : ''),
-                    newMessageSubject: msg.subject,
-                    newMessageMode: true,
-                    is_reply: true,
-                    is_public: (reactData.threads[thread].is_public ?? false),
-                    newMessage_isPublic: (reactData.threads[thread].is_public ?? false)
+                    ...replyState,
                   }, true);
                 }
                 : null

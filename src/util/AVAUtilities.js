@@ -3342,27 +3342,14 @@ export async function resolveVariables(pKey, pSession, options = {}) {
         }
         case 'weekday': {
           if (dType) {
-            if (dType.startsWith('today~')) {
-              let now = new Date();
-              let ttime = Number(instruction.split(/~/g)[1]);
-              let tnow = (now.getHours() * 100) + now.getMinutes();
-              if (tnow > ttime) { dType = 'tomorrow'; }
-              else { dType = 'today'; }
-            }
-            let keyDate = makeDate(dType);
+            let keyDate = makeDate(resolveDateCutoff(dType));
             response.push(front, keyDate.weekday);
           }
           break;
         }
         default: {
-          if (instruction.startsWith('today~')) {
-            let now = new Date();
-            let ttime = Number(instruction.split(/~/g)[1]);
-            let tnow = (now.getHours() * 100) + now.getMinutes();
-            if (tnow > ttime) { instruction = 'tomorrow'; }
-            else { instruction = 'today'; }
-          }
-          else if (instruction.startsWith('next_event~')) {
+          instruction = resolveDateCutoff(instruction);
+          if (instruction.startsWith('next_event~')) {
             let splitInstruction = instruction.split(/~/g);
             let oResponse = await getOccurenceList({
               client: pSession.client_id,
@@ -3396,6 +3383,14 @@ export async function resolveVariables(pKey, pSession, options = {}) {
     pKey = back;
   } while (pKey);
   return response.join('');
+}
+
+function resolveDateCutoff(value) {
+  const parts = value.split('~');
+  if (parts.length !== 3 || !/^\d{1,4}$/.test(parts[1])) { return value; }
+  const now = new Date();
+  const currentTime = (now.getHours() * 100) + now.getMinutes();
+  return currentTime > Number(parts[1]) ? parts[2] : parts[0];
 }
 
 export function parseSpreadsheet(pWorkbook) {

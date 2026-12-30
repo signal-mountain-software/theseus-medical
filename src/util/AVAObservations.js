@@ -118,7 +118,10 @@ export async function getObservations(pClient, pKey, options = {}) {
     observations = await dbClient
       .query(qQ)
       .promise()
-      .catch(error => { cl(`***getAct 956- ERR reading Observations*** caught error is: ${error}`, qQ); });
+      .catch(error => {
+        cl(`***getAct 956- ERR reading Observations*** caught error is: ${error}`, qQ);
+        if (options.throwOnError) { throw error; }
+      });
   }
   if (recordExists(observations)) {
     let oL = observations.Items.length;
@@ -219,12 +222,13 @@ export async function getMenuCategoryForDate(pClient, pSession, options = {}) {
 
 export async function makeObservationList(pObs, pSession, variables = {}, options = { clean: true }) {
   let returnList = [];
+  let rowSources = [];
   let returnQObj = {};
   let activityRec;
   let assignedClient = pSession.client_id;
   if (typeof (pObs) === 'string') {
     if (pObs.includes('//')) { [assignedClient, pObs] = pObs.split('//'); }
-    activityRec = await getActivity(assignedClient, pObs);
+    activityRec = await getActivity(assignedClient, pObs, { throwOnError: options && options.throwOnError });
   }
   else { activityRec = Object.assign({}, pObs); }
   if (activityRec?.validation?.values) {
@@ -234,7 +238,11 @@ export async function makeObservationList(pObs, pSession, variables = {}, option
       // Control instructions (~[...]) use text labels as lookup keys, not resolvable variables;
       // skip resolveVariables to prevent default-object keys from being unintentionally substituted.
       let this_entry = raw.startsWith('~[') ? raw : await resolveVariables(raw, pSession, variables);
-      if (!this_entry.startsWith('~')) { returnList.push(this_entry); }
+      const directSource = JSON.stringify(['activity', v]);
+      if (!this_entry.startsWith('~')) {
+        returnList.push(this_entry);
+        rowSources.push(directSource);
+      }
       else {
         // deconstruct this_entry as ~<oType>.<oKey>  
         // ex. ~includeobservations.todaysdinner gives 
@@ -245,8 +253,9 @@ export async function makeObservationList(pObs, pSession, variables = {}, option
           case (oType === 'includeObservations'): {
             let oClient = assignedClient;
             if (oKey.includes('//')) { [oClient, oKey] = oKey.split('//'); }
-            let [cList, cQual] = await getObservations(oClient, oKey, { session: pSession });
+            let [cList, cQual] = await getObservations(oClient, oKey, { session: pSession, throwOnError: options && options.throwOnError });
             returnList.push(...cList);
+            rowSources.push(...cList.map(() => JSON.stringify(['observation', v, oClient, oKey])));
             if (Object.keys(cQual).length > 0) { returnQObj = Object.assign(returnQObj, cQual); }
             break;
           }
@@ -262,6 +271,7 @@ export async function makeObservationList(pObs, pSession, variables = {}, option
           case (oType === 'lambda'): {
             let [cList, cQual] = await getLambda(oKey);
             returnList.push(...cList);
+            rowSources.push(...cList.map(() => JSON.stringify(['lambda', v, oKey])));
             if (Object.keys(cQual).length > 0) { returnQObj = Object.assign(returnQObj, cQual); }
             break;
           }
@@ -270,36 +280,33 @@ export async function makeObservationList(pObs, pSession, variables = {}, option
           }
           default: {
             returnList.push(this_entry);
+            rowSources.push(directSource);
           }
         }
       }
     }
     if (options && options.clean) {
       let cleanedList = [];
-      let sortedSection = [];
-      returnList.forEach(r => {
+      let cleanedSources = [];
+      let sectionRows = new Set();
+      returnList.forEach((r, index) => {
         if (r.startsWith('~')) {
-          if (sortedSection.length > 0) {
-            sortedSection.sort();
-            cleanedList.push(...sortedSection);
-            sortedSection = [];
-          }
           cleanedList.push(r);
+          cleanedSources.push(rowSources[index]);
+          sectionRows = new Set();
         }
-        else {
-          if (!sortedSection.includes(r)) {
-            sortedSection.push(r);
-          }
+        else if (!sectionRows.has(r)) {
+          cleanedList.push(r);
+          cleanedSources.push(rowSources[index]);
+          sectionRows.add(r);
         }
       });
-      if (sortedSection.length > 0) {
-        sortedSection.sort();
-        cleanedList.push(...sortedSection);
-      }
-      returnList = [...cleanedList];
+      returnList = cleanedList;
+      rowSources = cleanedSources;
     }
     activityRec.valid_values_list = returnList;
     activityRec.value_qualifiers = returnQObj;
+    activityRec.value_sources = rowSources;
   }
   return {
     'activityRec': activityRec,
@@ -336,10 +343,17 @@ export async function makeObservationList(pObs, pSession, variables = {}, option
         .promise()
         .catch((err) => {
           cl('error on invoke', JSON.stringify(err));
+          if (options && options.throwOnError) { throw err; }
           return [`~~${JSON.stringify(err)}`];
         });
       if (data) {
+        if (options && options.throwOnError && data.FunctionError) {
+          throw new Error(`Unable to load activity values from ${lFunction}.`);
+        }
         let payloadObject = JSON.parse(data.Payload);
+        if (options && options.throwOnError && payloadObject.response_code !== 200) {
+          throw new Error(`Unable to load activity values from ${lFunction}.`);
+        }
         if (payloadObject.response_code === 200) { rValues = [...payloadObject.response_values]; }
         if (payloadObject.response_qualifiers) { rQual = [...payloadObject.response_qualifiers]; }
       }
@@ -366,7 +380,7 @@ export async function getObservationOptions(pObs) {
   return result;
 }
 
-export async function getActivity(pClient, pCode) {
+export async function getActivity(pClient, pCode, options = {}) {
   let qQ = {
     Key: { client_id: pClient, activity_code: pCode },
     TableName: "Activities"
@@ -374,10 +388,14 @@ export async function getActivity(pClient, pCode) {
   let activityRec = await dbClient
     .get(qQ)
     .promise()
-    .catch(error => { cl(`***ERR reading Activity*** caught error is: ${error}`, qQ); });
+    .catch(error => {
+      cl(`***ERR reading Activity*** caught error is: ${error}`, qQ);
+      if (options.throwOnError) { throw error; }
+    });
   if (recordExists(activityRec)) {
     return activityRec.Item;
   }
+  if (options.throwOnError) { throw new Error(`Activity not found: ${pClient} / ${pCode}`); }
   return {};
 };
 

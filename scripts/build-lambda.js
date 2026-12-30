@@ -43,12 +43,37 @@ console.log(`\n[2/2] Creating ${outputZip} …`);
 if (fs.existsSync(outputZip)) { fs.unlinkSync(outputZip); }
 
 if (process.platform === 'win32') {
-  // PowerShell — available on all modern Windows
-  const src = path.join(lambdaDir, '*');
-  execSync(
-    `powershell -NoProfile -Command "Compress-Archive -Path '${src}' -DestinationPath '${outputZip}'"`,
-    { stdio: 'inherit' }
-  );
+  // PowerShell's Compress-Archive (and even .NET's ZipFile.CreateFromDirectory
+  // under Windows PowerShell's bundled .NET Framework) stores path separators
+  // as backslashes, which violates the zip spec and breaks extraction on
+  // Lambda's Linux runtime (nested node_modules folders silently fail to
+  // resolve, e.g. "Cannot find module"). Build the archive entry-by-entry
+  // instead, forcing POSIX-style forward slashes for every path.
+  const zipScript = `
+Add-Type -AssemblyName System.IO.Compression;
+Add-Type -AssemblyName System.IO.Compression.FileSystem;
+$srcDir = '${lambdaDir}';
+$destZip = '${outputZip}';
+$zip = [System.IO.Compression.ZipFile]::Open($destZip, [System.IO.Compression.ZipArchiveMode]::Create);
+try {
+  Get-ChildItem -Path $srcDir -Recurse -File | ForEach-Object {
+    $relPath = $_.FullName.Substring($srcDir.Length + 1).Replace('\\', '/');
+    $entry = $zip.CreateEntry($relPath, [System.IO.Compression.CompressionLevel]::Optimal);
+    $entryStream = $entry.Open();
+    $fileStream = [System.IO.File]::OpenRead($_.FullName);
+    try { $fileStream.CopyTo($entryStream) } finally { $fileStream.Dispose(); $entryStream.Dispose(); }
+  }
+} finally {
+  $zip.Dispose();
+}
+`;
+  const tempScriptPath = path.join(root, 'lambda', `.build-zip-${lambdaName}.ps1`);
+  fs.writeFileSync(tempScriptPath, zipScript);
+  try {
+    execSync(`powershell -NoProfile -ExecutionPolicy Bypass -File "${tempScriptPath}"`, { stdio: 'inherit' });
+  } finally {
+    fs.unlinkSync(tempScriptPath);
+  }
 } else {
   // macOS / Linux
   execSync(`zip -r "${outputZip}" .`, { cwd: lambdaDir, stdio: 'inherit' });

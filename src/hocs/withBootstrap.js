@@ -1473,6 +1473,13 @@ export default Component => props => {
         text: (URLmsg.text || null),
         thread_id: (URLmsg.thread || URLmsg.thread_id || null),
         subject: (URLmsg.subject || null),
+        // Original message being replied to - from MessageReplyTrigger - lets MessageForm
+        // show a quote preview even though this deep-link entry point skips loading thread history.
+        reply_message_text: (URLmsg.message_text || null),
+        reply_sent_time: (URLmsg.sent_time || null),
+        // Group Chat (public) threads are one ongoing conversation - MessageForm uses this to
+        // load the entire thread instead of just the single linked message.
+        is_public: (URLmsg.is_public ?? false),
       }), { path: '/' });
     }
     setAVAReady(true);
@@ -1616,6 +1623,33 @@ export default Component => props => {
       });
     if (recordExists(urlMessageRec)) {
       Object.assign(urlData, urlMessageRec.Item);
+      // Lazily fetch the actual message body - only needed the rare time someone taps this link
+      // to reply - rather than duplicating every (often long, rich-text) message body into
+      // MessageReplyTrigger up front for every recipient.
+      if (urlData.composite_key && urlData.thread_id) {
+        let theseusMessageRec = await dbClient
+          .get({
+            Key: { thread_id: urlData.thread_id, composite_key: urlData.composite_key },
+            TableName: "TheseusMessages"
+          })
+          .promise()
+          .catch((error) => {
+            console.log({ 'Bad get on TheseusMessages - caught error is': error });
+          });
+        if (recordExists(theseusMessageRec)) {
+          const contentCurrent = theseusMessageRec.Item.content?.current || {};
+          const langContent = contentCurrent.en
+            || contentCurrent.original
+            || Object.values(contentCurrent).find((v) => v && typeof v === 'object' && 'text' in v);
+          if (langContent?.text) {
+            urlData.message_text = langContent.text;
+          }
+          urlData.sent_time = theseusMessageRec.Item.created_time;
+          // Lets MessageForm tell a Group Chat deep link (where the whole thread is the
+          // conversation) apart from a private 1:1 reply (where the single linked message is).
+          urlData.is_public = theseusMessageRec.Item.is_public ?? false;
+        }
+      }
     }
     return urlData;
   };

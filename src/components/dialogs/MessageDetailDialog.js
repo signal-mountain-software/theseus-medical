@@ -153,10 +153,10 @@ const useStyles = makeStyles((theme) => ({
 function getFlagPillClass(label, classes) {
     const labelLower = String(label || '').toLowerCase();
     if (labelLower === 'opened' || labelLower === 'responded') { return classes.flagPillGreenSolid; }
-    if (['ava only', 'auto cc', 'carrier ok', 'duplicate', 'machine', 'held', 'redirected'].includes(labelLower)) {
+    if (['ava only', 'auto cc', 'carrier ok', 'duplicate', 'machine', 'held', 'redirected', 'auto-reply'].includes(labelLower)) {
         return classes.flagPillOrangeOutline;
     }
-    if (['complaint', 'blocked'].includes(labelLower)) { return classes.flagPillRedOutline; }
+    if (['complaint', 'blocked', 'bounced', 'reported spam', 'opted out'].includes(labelLower)) { return classes.flagPillRedOutline; }
     return '';
 }
 
