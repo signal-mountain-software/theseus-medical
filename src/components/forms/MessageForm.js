@@ -1210,6 +1210,9 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     let totalCount = deliveryRecs.length;
     for (let this_deliveryRec of deliveryRecs) {
       totalProcessed++;
+      if (this_deliveryRec.system_generated) {   // AVA's own routing-failure/disambiguation notices - never shown
+        continue;
+      }
       //    if (this_deliveryRec.sent_from === this_deliveryRec.deliver_to) {    // a message to myself?  ignore...
       //      continue;
       //    }
@@ -1353,11 +1356,17 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
           }
           reactData.threads[this_deliveryRec.thread_id].messages[message_number].recipients[recipient_number].methods[this_method] = {
             last_update_time: this_deliveryRec.created_time,
-            result: this_deliveryRec.results.success.includes(this_recipient_key) ? 'Sucessfully sent' :
+            result: this_deliveryRec.results.success.includes(this_recipient_key) ? 'In Process' :
               (this_deliveryRec.results.duplicate.includes(this_recipient_key) ? 'Not sent - duplicate destination address' :
                 (this_deliveryRec.results.pending.includes(this_recipient_key) ? 'Scheduled - not yet sent' : 'Failed to send')),
             composite_key: `${this_deliveryRec.composite_key}~D:${this_recipient_key}`
           };
+          // A real delivery method now exists for this recipient, so the optimistic 'in Process'
+          // placeholder seeded at send time (keyed by array index, never resolvable to a real
+          // record) is stale and would otherwise linger in the dialog forever.
+          if (this_method !== 'in Process') {
+            delete reactData.threads[this_deliveryRec.thread_id].messages[message_number].recipients[recipient_number].methods['in Process'];
+          }
         }
       }
 
@@ -1525,7 +1534,8 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
         if (recordExists(this_status)) {
           this_recipient.methods[this_method].result = makeResultText({
             resultArray: this_status.Item.results,
-            currentValue: this_recipient.methods[this_method].result
+            currentValue: this_recipient.methods[this_method].result,
+            method: this_method
           });
         }
       }
@@ -1585,33 +1595,46 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     }
     for (let this_method in this_recipient.methods) {
       let result;
-      switch (this_recipient.methods[this_method].result) {
-        case 'submitted': {
-          result = 'Sent';
-          break;
-        }
-        case 'userDisconnect': {
-          result = 'Call answered; user disconnected';
-          break;
-        }
-        case 'callComplete': {
-          result = 'Call completed';
-          break;
-        }
-        case 'delivered': {
-          result = 'Delivery confirmed';
-          break;
-        }
-        case 'open': {
-          result = 'Message opened';
-          break;
-        }
-        case 'duplicate': {
-          result = `Duplicated another person's address`;
-          break;
-        }
-        default: {
-          result = this_recipient.methods[this_method].result;
+      const rawResult = this_recipient.methods[this_method].result;
+      const lowerRawResult = String(rawResult).toLowerCase();
+      // The 'AVA' method means there was never a real delivery path (e-Mail/text/phone) - the
+      // message simply waits in-app. Only a reply (or, if we ever track it, an in-app "open") is
+      // meaningful there; every other status (submitted/duplicate/pending/etc.) is masked with one
+      // honest, generic label instead of showing channel-specific noise that can't really apply.
+      if (this_method === 'AVA' &&
+        !lowerRawResult.startsWith('replied') && !lowerRawResult.startsWith('reply') &&
+        !lowerRawResult.startsWith('opened') && lowerRawResult !== 'open') {
+        result = 'Available in app';
+      }
+      else {
+        switch (rawResult) {
+          case 'submitted': {
+            result = 'In Process';
+            break;
+          }
+          case 'userDisconnect': {
+            result = 'Call answered; user disconnected';
+            break;
+          }
+          case 'callComplete': {
+            result = 'Call completed';
+            break;
+          }
+          case 'delivered': {
+            result = 'Delivery confirmed';
+            break;
+          }
+          case 'open': {
+            result = 'Message opened';
+            break;
+          }
+          case 'duplicate': {
+            result = `Duplicated another person's address`;
+            break;
+          }
+          default: {
+            result = rawResult;
+          }
         }
       }
       this_line += ` ${this_recipient.wasHeld ? 'held, then ' : ''}via ${this_method} - ${result}`;
@@ -1628,6 +1651,7 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     */
     let resultText = request.currentValue;
     let alreadyOpened = false;
+    let hasDefiniteStatus = false;
     for (let this_result of request.resultArray) {
       const clientTZ = state.session.client_timezone;
       const lowerResult = this_result.result.toLowerCase();
@@ -1636,6 +1660,13 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
       }
       else if (lowerResult === 'response') {
         return `Call responded to with "${this_result.response}" ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+      }
+      // The 'AVA' method has no real delivery pathway (no e-Mail/text/phone was ever attempted) -
+      // the message just waits in-app. Only a reply (handled above) or an in-app "open" (if we ever
+      // track one) are meaningful there, so every other raw status is skipped here in favor of one
+      // honest, generic label applied after the loop below.
+      else if (request.method === 'AVA' && lowerResult !== 'open') {
+        continue;
       }
       // Bounces/complaints/auto-replies are terminal-enough statuses that - like a reply - should
       // always surface regardless of what other (e.g. stale "submitted"/"send") entries exist in
@@ -1670,16 +1701,20 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
           undetermined: 'Undetermined'
         };
         const friendlyLabel = rawSubType ? (bounceLabels[rawSubType] || sentenceCase(rawSubType)) : null;
-        return `Undeliverable${friendlyLabel ? ` (${friendlyLabel})` : ''} ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+        // No timestamp here - posted_time is only when we (belatedly) learned of the bounce, not a
+        // meaningful event time, so showing it would be misleading rather than informative.
+        return `Undeliverable${friendlyLabel ? ` (${friendlyLabel})` : ''}`;
       }
       else if (lowerResult.startsWith('reportedspam') || lowerResult === 'complaint') {
         return `Reported as spam ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
       }
       // SMS delivery failures (AWS SNS only ever reports SUCCESS/FAILURE for a text) - render with
       // the same "Undeliverable" wording as an e-Mail bounce so it picks up the same "Bounced" flag.
+      // Same reasoning as the e-Mail bounce above: no timestamp, since posted_time is only when we
+      // learned of the failure, not a meaningful event time.
       else if (lowerResult === 'undeliverable') {
         const providerResponse = this_result.info && this_result.info.providerResponse;
-        return `Undeliverable${providerResponse ? ` (${providerResponse})` : ''} ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+        return `Undeliverable${providerResponse ? ` (${providerResponse})` : ''}`;
       }
       else if (lowerResult === 'optout') {
         return `Opted out ("STOP") ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
@@ -1691,6 +1726,7 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
         if (this_result.result.toLowerCase() === 'open') {
           resultText = `Opened ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
           alreadyOpened = true;
+          hasDefiniteStatus = true;
         }
         else if (this_result.result.toLowerCase().startsWith('deliver')) {
           resultText = `Delivery`;
@@ -1698,18 +1734,34 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
             resultText += ` confirmed by ${this_result.info.phoneCarrier}`;
           }
           resultText += ` ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+          hasDefiniteStatus = true;
         }
         else if ((this_result.result.toLowerCase().includes('no answer')) || (this_result.result.toLowerCase().includes('busy'))) {
           resultText = `No answer ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
+          hasDefiniteStatus = true;
         }
         else if (this_result.result.toLowerCase().includes('answered')) {
           resultText = `${sentenceCase(this_result.result)} ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
           alreadyOpened = true;
+          hasDefiniteStatus = true;
+        }
+        // "submitted" is the very first status ever recorded for a recipient (so - since newer
+        // events are unshifted to the front of resultArray - it is always encountered last here).
+        // It only means "handed off to mailman", not confirmed delivery, so it must act purely as
+        // a fallback: once any later/better status above has already set resultText, leave it
+        // alone rather than letting this older, less informative entry clobber it.
+        else if (!hasDefiniteStatus && this_result.result.toLowerCase() === 'submitted') {
+          resultText = `In Process ${makeDate(this_result.posted_time, { timeZone: clientTZ }).oaDate}`;
         }
         else {
 
         }
       }
+    }
+    if (request.method === 'AVA' && resultText === request.currentValue) {
+      // No reply or (future) open event was found - showing a channel-specific-looking status
+      // (e.g. the raw "submitted" guess) would be misleading since nothing was ever really "sent".
+      return 'Available in app';
     }
     return resultText;
   }
@@ -2890,7 +2942,8 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
                                                       if (recordExists(this_status)) {
                                                         this_recipient.methods[this_method].result = makeResultText({
                                                           resultArray: this_status.Item.results,
-                                                          currentValue: this_recipient.methods[this_method].result
+                                                          currentValue: this_recipient.methods[this_method].result,
+                                                          method: this_method
                                                         });
                                                       }
                                                     }
