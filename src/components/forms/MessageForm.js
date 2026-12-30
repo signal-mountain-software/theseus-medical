@@ -1210,6 +1210,9 @@ export default ({ pPerson, pClient, pMessageList, onReset, defaultValue, options
     let totalCount = deliveryRecs.length;
     for (let this_deliveryRec of deliveryRecs) {
       totalProcessed++;
+      if (this_deliveryRec.system_generated) {   // AVA's own routing-failure/disambiguation notices - never shown
+        continue;
+      }
       //    if (this_deliveryRec.sent_from === this_deliveryRec.deliver_to) {    // a message to myself?  ignore...
       //      continue;
       //    }

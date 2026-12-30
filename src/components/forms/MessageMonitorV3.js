@@ -3343,6 +3343,10 @@ export default function MessageMonitorV3({ defaults = {}, onClose = () => { } })
             const party2IdSet = new Set(queryParty2Ids);
 
             const filtered = scanResults.filter(message => {
+                if (message.system_generated) {   // AVA's own routing-failure/disambiguation notices - never shown
+                    logFilteredOut('system_generated', message);
+                    return false;
+                }
                 const sender = String(message.sent_from || '').toLowerCase();
                 const receivers = normalizeReceivers(message).map(r => r.toLowerCase());
 
@@ -3583,6 +3587,7 @@ export default function MessageMonitorV3({ defaults = {}, onClose = () => { } })
             setBaseMessages(prev => {
                 const groupedMap = new Map(prev.map(m => [m.message_identity_key, { ...m, delivery_items: [...(m.delivery_items || [m])] }]));
                 freshItems.forEach(item => {
+                    if (item.system_generated) { return; }   // AVA's own routing-failure/disambiguation notices - never shown
                     const messageKey = getMessageIdentityKey(item);
                     const derivedFlags = { ...getResultFlags(item), ...getRecipientFlags(item), ...(item.derived_flags || {}) };
                     const enriched = { ...item, derived_flags: derivedFlags };
